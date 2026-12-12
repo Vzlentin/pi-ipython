@@ -46,6 +46,12 @@ const seen = [];
 /** When set, the next cell-start listener commits a task-owned conversation and then writes this file. */
 let commitMarker;
 
+/**
+ * When set, the next cell-start listener waits for this file, then runs an ipython call nested in that cell with its
+ * api, and writes `<file>.done` when the nested call ends.
+ */
+let nestAfter;
+
 /** The result of the last ipython call that the `caller` tool made through `executeTool`. */
 let nested;
 
@@ -118,6 +124,16 @@ async function openHost(options) {
 				(error) => console.error("commit from cell-start failed:", error),
 			);
 	});
+	events.on("ipython:cell-start", ({ api, context }) => {
+		const marker = nestAfter;
+
+		if (marker === undefined) return;
+		nestAfter = undefined;
+		waitFor(() => existsSync(marker))
+			.then(() => api.executeTool("ipython", { code: "pass" }, context))
+			.catch(() => {})
+			.finally(() => writeFileSync(`${marker}.done`, ""));
+	});
 	const tool = ipython({ durable, ai: hostAi, events }, options);
 	const [ipythonTool] = tool.extensions[0].tools;
 	assert.deepEqual(ipythonTool.parameters, PARAMETERS);
@@ -154,6 +170,17 @@ function assertPaired(from, id) {
 		["ipython:cell-start", id],
 		["ipython:cell-end", id],
 	]);
+}
+
+/** The count of kernels that started for `id` since the event at index `from`. */
+function kernelStarts(from, id) {
+	return seen.slice(from).filter(([name, conversation]) => name === "ipython:kernel-starting" && conversation === id)
+		.length;
+}
+
+/** Resolves after `ms` milliseconds. */
+function sleep(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Starts one model turn that runs `code` as a call of `tool`; returns its submission. */
@@ -339,6 +366,109 @@ try {
 		await host.close();
 	}
 
+	// A cell that runs longer than the idle timeout keeps its kernel, and the next cell finds the same kernel.
+	host = await openHost({ idleTimeoutMs: 800 });
+
+	try {
+		const id = String(host.conversation.id);
+		await cell(host.conversation, "z = 1");
+		const from = seen.length;
+		const slow = await cell(host.conversation, "import time\ntime.sleep(1.4)\nz += 1");
+		assert.equal(slow.isError, false, slow.text);
+		const next = await cell(host.conversation, "print(z)");
+		assert.equal(next.isError, false, next.text);
+		assert.match(next.text, /^2$/m, "the slow cell ran to its end on the live kernel");
+		assert.doesNotMatch(next.text, /ipython_state_restored/, "the live kernel needs no restore");
+		assert.equal(kernelStarts(from, id), 0, "no kernel stops while a cell runs longer than the idle timeout");
+	} finally {
+		await host.close();
+	}
+
+	// Cells that come before the idle timeout ends keep the same kernel for longer than the idle timeout.
+	host = await openHost({ idleTimeoutMs: 800 });
+
+	try {
+		const id = String(host.conversation.id);
+		const from = seen.length;
+		const started = Date.now();
+		await cell(host.conversation, "n = 0");
+
+		for (let index = 0; index < 6; index += 1) {
+			await sleep(300);
+			const step = await cell(host.conversation, "n += 1\nprint(n)");
+			assert.equal(step.isError, false, step.text);
+			assert.doesNotMatch(step.text, /ipython_state_restored/, "each cell finds the live kernel");
+		}
+
+		assert.ok(Date.now() - started > 1_600, "the cells span more than twice the idle timeout");
+		assert.match((await cell(host.conversation, "print(n)")).text, /^6$/m);
+		assert.equal(kernelStarts(from, id), 1, "each cell resets the idle timeout");
+	} finally {
+		await host.close();
+	}
+
+	// The end of a nested call does not stop the kernel while the cell around it still runs.
+	host = await openHost({ idleTimeoutMs: 800 });
+
+	try {
+		const id = String(host.conversation.id);
+		await cell(host.conversation, "w = 1");
+		const marker = join(root, "nest-ready");
+		nestAfter = marker;
+		const from = seen.length;
+
+		const outer = await cell(
+			host.conversation,
+			`import os, pathlib, time
+pathlib.Path(${JSON.stringify(marker)}).touch()
+while not os.path.exists(${JSON.stringify(`${marker}.done`)}):
+    time.sleep(0.01)
+time.sleep(1.4)
+w += 1`,
+		);
+
+		assert.equal(outer.isError, false, outer.text);
+		assert.ok(
+			seen.slice(from).filter(([name]) => name === "ipython:cell-start").length === 2,
+			"a nested call ran in the cell",
+		);
+		const next = await cell(host.conversation, "print(w)");
+		assert.match(next.text, /^2$/m, "the outer cell ran to its end on the live kernel");
+		assert.doesNotMatch(next.text, /ipython_state_restored/);
+		assert.equal(kernelStarts(from, id), 0, "the kernel stays while the outer cell runs");
+	} finally {
+		nestAfter = undefined;
+		await host.close();
+	}
+
+	// close() cancels the idle timers, so no idle stop runs after it.
+	const idleMs = 657;
+	const realSetTimeout = globalThis.setTimeout;
+	let idleFires = 0;
+
+	globalThis.setTimeout = (callback, delay, ...args) =>
+		realSetTimeout(
+			delay === idleMs
+				? (...values) => {
+						idleFires += 1;
+						callback(...values);
+					}
+				: callback,
+			delay,
+			...args,
+		);
+
+	try {
+		host = await openHost({ idleTimeoutMs: idleMs });
+		await cell(host.conversation, "v = 1");
+		await host.close();
+		assert.equal(idleFires, 0, "the idle timer was still pending when close() ran");
+		await sleep(idleMs + 500);
+		assert.equal(idleFires, 0, "no idle timer fires after close()");
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+	}
+
 	// A failed save keeps the live namespace, and the document gets only the checkpoints that are on disk.
 	host = await openHost();
 
@@ -429,7 +559,7 @@ g = 2`;
 	}
 
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, long output, nested calls, failed save and cancelled save passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save and cancelled save passed",
 	);
 } finally {
 	restoreEnvironment();
