@@ -27,7 +27,7 @@ jobs:
           node-version: 22
           cache: npm
       # The tests provision the kernel's Python 3.12 environment from core/uv.lock with uv.
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: core/uv.lock
