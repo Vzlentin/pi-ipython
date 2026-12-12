@@ -218,14 +218,14 @@ import ipython from "pi-ipython/durable/index.ts";
 const tool = ipython({ durable, ai, events });
 for (const extension of tool.extensions) registry.install(extension);
 
-// When the host stops: wait for pending checkpoints, then stop every kernel.
+// When the host stops: stop every kernel.
 await tool.close();
 ```
 
 Differences from Pi:
 
-- Each conversation gets its own kernel, in the working directory of the conversation.
-- Checkpoint IDs are `pi-ipython.checkpoint` entries of the conversation. A fork, or a store that opens again after a crash, restores the latest checkpoint of its own history.
+- Each conversation gets its own kernel, in the working directory of the conversation. A kernel with no cell for 5 minutes stops. Its saved full-output files go with it. `ipython(host, { idleTimeoutMs })` sets another time.
+- Each cell waits until its checkpoint is on disk. Then it adds the checkpoint ID to `pi-ipython.state`, a rewindable document of the conversation. A fork copies the document as of its fork entry. A fork, a store that opens again after a crash, or the next kernel after an idle stop, restores the latest checkpoint of its own history.
 - Kernel resets, restore notes and the truncation line are diagnostics, which the host shows after the output.
 - A tool that runs a cell through `api.executeTool` gets the result object of [Codemode scripts](#codemode-scripts) as `structuredOutput`.
 - `ipython:kernel-starting` also has `conversationId`. Each cell also emits `ipython:cell-start` with `{ conversationId, api, context }` before it runs, and `ipython:cell-end` with `{ conversationId }` after it ends, also when it fails. While the cell runs, a listener can use `api.commit(..., context)`, for example to create a conversation owned by `api.taskId`.

@@ -87,7 +87,7 @@ const STRUCTURED_OUTPUT = {
 };
 
 /** A host process: a Harness over the store, with the ipython extension installed from its pi-durable entry. */
-async function openHost() {
+async function openHost(options) {
 	const events = new EventEmitter();
 
 	for (const name of ["ipython:cell-start", "ipython:cell-end", "ipython:kernel-starting"]) {
@@ -106,7 +106,7 @@ async function openHost() {
 				(error) => console.error("commit from cell-start failed:", error),
 			);
 	});
-	const tool = ipython({ durable, ai: hostAi, events });
+	const tool = ipython({ durable, ai: hostAi, events }, options);
 	const [ipythonTool] = tool.extensions[0].tools;
 	assert.deepEqual(ipythonTool.parameters, PARAMETERS);
 	assert.deepEqual(ipythonTool.structuredOutputSchema, STRUCTURED_OUTPUT);
@@ -224,7 +224,7 @@ try {
 		await host.close();
 	}
 
-	// A new process on the same store finds the checkpoints through the conversation's entries.
+	// A new process on the same store finds the checkpoints in the conversation's document.
 	host = await openHost();
 
 	try {
@@ -249,6 +249,16 @@ try {
 		);
 		assert.match(forked.text, /<ipython_state_restored>/, "a fork restores its own history");
 		assert.match(forked.text, /^7$/m, "the fork sees the state at its fork entry");
+
+		const child = await cell(fork, "x = 70");
+		await cell(fork, "x = 71");
+		const grandchild = await fork.fork(child.entryId, { ownership: { kind: "ownerless" } }, context);
+		assert.match(
+			(await cell(grandchild, "print(x)")).text,
+			/^70$/m,
+			"a fork of a fork sees the state at its fork entry",
+		);
+		assert.match((await cell(fork, "print(x)")).text, /^71$/m, "the first fork keeps its own state");
 
 		const main = await cell(host.conversation, "print(x)");
 		assert.match(main.text, /^8$/m, "the parent keeps its own state");
@@ -287,8 +297,33 @@ try {
 		await host.close();
 	}
 
+	// An idle kernel stops; the next cell starts a new one and restores from the document.
+	host = await openHost({ idleTimeoutMs: 200 });
+
+	try {
+		const id = String(host.conversation.id);
+		await cell(host.conversation, "y = 5");
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		const from = seen.length;
+		const later = await cell(host.conversation, "print(y + 1)");
+		assert.deepEqual(
+			seen.slice(from),
+			[
+				["ipython:cell-start", id],
+				["ipython:kernel-starting", id],
+				["ipython:cell-end", id],
+			],
+			"the cell after an idle stop starts a new kernel",
+		);
+		assert.equal(later.isError, false, later.text);
+		assert.match(later.text, /<ipython_state_restored>/);
+		assert.match(later.text, /^6$/m);
+	} finally {
+		await host.close();
+	}
+
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, long output and nested calls passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, long output and nested calls passed",
 	);
 } finally {
 	restoreEnvironment();

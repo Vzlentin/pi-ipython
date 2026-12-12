@@ -188,8 +188,13 @@ export class Checkpoints {
 		onProgress: (message: string) => void,
 	): Promise<string[]> {
 		if (!this.enabled) return Promise.resolve([]);
-		// Serialized with saves and other syncs; the kernel refuses overlapping requests as busy.
-		const run = this.pending.then(() => this.restoreBranch(candidates, cwd, signal, onProgress));
+
+		return this.enqueue(() => this.restoreBranch(candidates, cwd, signal, onProgress));
+	}
+
+	/** Runs `task` after the queued syncs and saves; the kernel refuses overlapping requests as busy. */
+	private enqueue<T>(task: () => Promise<T>): Promise<T> {
+		const run = this.pending.then(task);
 		this.pending = run.then(
 			() => {},
 			() => {},
@@ -250,17 +255,35 @@ export class Checkpoints {
 	save(): string | undefined {
 		if (!this.enabled) return undefined;
 		const id = randomUUID();
-		this.pending = this.pending
-			.then(() => new Promise<void>((resolve) => setImmediate(resolve)))
-			.then(() => this.call("save", [id], { timeoutMs: SAVE_TIMEOUT_MS }))
-			.then(
-				() => {},
-				(error) => {
-					this.saveFailure = `IPython checkpoint for the previous cell was not saved: ${errorText(error)}`;
-				},
-			);
+		void this.enqueue(async () => {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			await this.persist(id);
+		});
 
 		return id;
+	}
+
+	/**
+	 * Saves the namespace after a cell and resolves with its checkpoint ID once the checkpoint is on disk. A failed save
+	 * resolves with `undefined` and is reported on the next sync; a cancelled save rejects.
+	 */
+	saveNow(signal?: AbortSignal): Promise<string | undefined> {
+		if (!this.enabled) return Promise.resolve(undefined);
+
+		return this.enqueue(() => this.persist(randomUUID(), signal));
+	}
+
+	private async persist(id: string, signal?: AbortSignal): Promise<string | undefined> {
+		try {
+			await this.call("save", [id], { timeoutMs: SAVE_TIMEOUT_MS, signal });
+
+			return id;
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			this.saveFailure = `IPython checkpoint for the previous cell was not saved: ${errorText(error)}`;
+
+			return undefined;
+		}
 	}
 
 	async close(): Promise<void> {

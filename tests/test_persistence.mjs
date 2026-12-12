@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createRuntime } from "../core/persistence.ts";
 import { createExtensionHarness, createKernel, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
 
 function delayedSerialization(ready, release) {
@@ -514,6 +515,38 @@ print('saved')`);
 		await kernel.shutdown();
 	}
 
+	// saveNow resolves only after the checkpoint is on disk.
+	const awaitedRoot = join(root, "awaited");
+	mkdirSync(awaitedRoot);
+	process.env.XDG_CACHE_HOME = join(awaitedRoot, "cache");
+	const awaited = createRuntime({ events: { emit: () => {} } }, awaitedRoot);
+
+	try {
+		await awaited.checkpoints.sync([], awaitedRoot, undefined, () => {});
+		const awaitedReady = join(awaitedRoot, "save-ready");
+		const awaitedRelease = join(awaitedRoot, "save-release");
+		await runKernel(awaited.kernel, delayedSerialization(awaitedReady, awaitedRelease), awaitedRoot);
+		let savedId;
+
+		const saving = awaited.checkpoints.saveNow().then((id) => {
+			savedId = id;
+		});
+
+		try {
+			await waitFor(() => existsSync(awaitedReady));
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			assert.equal(savedId, undefined, "saveNow must not resolve before the save ends");
+		} finally {
+			writeFileSync(awaitedRelease, "release");
+		}
+
+		await saving;
+		assert.match(savedId, /^[0-9a-f-]{36}$/);
+		assert.equal(existsSync(join(store(process.env.XDG_CACHE_HOME), "manifests", `${savedId}.json`)), true);
+	} finally {
+		await awaited.close();
+	}
+
 	// A checkpoint ID from imported session JSON is data, never a path.
 	const hostileRoot = join(root, "hostile");
 	mkdirSync(hostileRoot);
@@ -623,5 +656,5 @@ print('saved')`);
 }
 
 console.log(
-	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, GC, security, UUID validation, permissions and opt-out passed",
+	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, GC, awaited save, security, UUID validation, permissions and opt-out passed",
 );

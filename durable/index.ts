@@ -1,15 +1,16 @@
 /**
  * The `ipython` tool for hosts that run agents on pi-durable, such as the workflows engine.
  *
- * Each conversation gets its own kernel. A cell's checkpoint ID is an entry of its conversation, so a fork, or a store
- * reopened after a crash, restores the namespace of its own history.
+ * Each conversation gets its own kernel, which stops after it has been idle for some time. The checkpoint IDs of a
+ * conversation are a rewindable document, so a fork, a store reopened after a crash, or the next kernel after an idle stop,
+ * restores the namespace of its own history.
  *
  * The host passes its pi-durable and pi-ai modules, so this package loads no second copy of either. It also passes the
  * event bus that its other extensions share; pi-rlm adds its kernel setup there on `ipython:kernel-starting`.
  */
 import type * as Ai from "@earendil-works/pi-ai";
 import type * as Durable from "@earendil-works/pi-durable";
-import type { ConversationId, Cursor, Tx } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { CELL_PARAMETERS, CELL_RESULT_SCHEMA, cellResult, DESCRIPTION } from "../core/cell.ts";
 import { describeError, KERNEL_STARTING_EVENT, type KernelStartingEvent } from "../core/kernel-runtime.ts";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES } from "../core/output.ts";
@@ -33,30 +34,46 @@ export interface DurableHost {
 	readonly events: DurableEvents;
 }
 
-export const CHECKPOINT_ENTRY_KIND = "pi-ipython.checkpoint";
+export interface DurableOptions {
+	/** How long a conversation's kernel stays alive with no cell running. The default is 5 minutes. */
+	readonly idleTimeoutMs?: number;
+}
 
-export default function ipython({ durable, events }: DurableHost) {
-	const CheckpointEntry = durable.defineEntry<{ checkpoint: string }>(CHECKPOINT_ENTRY_KIND);
-	// One kernel per conversation until close(). Hosts with many conversations will need idle eviction.
-	const runtimes = new Map<string, Runtime>();
+/** The kernel of one conversation, with the count of its cells in progress, nested calls included. */
+interface Live {
+	readonly runtime: Runtime;
+	cells: number;
+	idle?: ReturnType<typeof setTimeout>;
+}
+
+export default function ipython({ durable, events }: DurableHost, { idleTimeoutMs = 300_000 }: DurableOptions = {}) {
+	// The checkpoint IDs of the conversation, oldest first. A fork copies them as of its fork entry.
+	const IpythonStateDoc = durable.defineDoc<{ checkpoints: string[] }>({
+		kind: "pi-ipython.state",
+		version: 1,
+		scope: "conversation",
+		history: "rewindable",
+		fork: "asOf",
+		initial: () => ({ checkpoints: [] }),
+		checkpointWhen: () => true,
+	});
+
+	const lives = new Map<string, Live>();
+	// Closes of idle kernels; a failed one stays here so that close() reports it.
+	const evictions = new Set<Promise<void>>();
 	let closing: Promise<void> | undefined;
 
-	/**
-	 * The checkpoint IDs visible from `conversationId`, through its fork ancestry, newest first. This reads the whole
-	 * history on every cell; stop at the newest ID if long conversations get slow.
-	 */
-	async function checkpointIds(tx: Tx, conversationId: ConversationId): Promise<string[]> {
-		const ids: string[] = [];
-		let cursor: Cursor | undefined;
-
-		do {
-			const page = await tx.scanEntries({ conversationId, order: "descending" }, 256, cursor);
-
-			for (const entry of page.items) if (CheckpointEntry.is(entry)) ids.push(entry.data.checkpoint);
-			cursor = page.next;
-		} while (cursor !== undefined);
-
-		return ids;
+	/** Stops the kernel of `key` after `idleTimeoutMs`, unless a cell starts before. */
+	function armIdle(key: string, live: Live): void {
+		live.idle = setTimeout(() => {
+			lives.delete(key);
+			const eviction = live.runtime.close();
+			evictions.add(eviction);
+			eviction.then(
+				() => evictions.delete(eviction),
+				() => {},
+			);
+		}, idleTimeoutMs).unref();
 	}
 
 	const tool = durable.defineTool({
@@ -76,19 +93,25 @@ export default function ipython({ durable, events }: DurableHost) {
 			const key = String(conversationId);
 			events.emit("ipython:cell-start", { conversationId, api, context });
 
-			try {
-				let runtime = runtimes.get(key);
+			let live: Live | undefined;
 
-				if (!runtime) {
+			try {
+				live = lives.get(key);
+
+				if (!live) {
 					const emit = (name: typeof KERNEL_STARTING_EVENT, data: KernelStartingEvent) =>
 						events.emit(name, Object.assign(data, { conversationId }));
 
-					runtimes.set(key, (runtime = createRuntime({ events: { emit } }, cwd)));
+					live = { runtime: createRuntime({ events: { emit } }, cwd), cells: 0 };
+					lives.set(key, live);
 				}
 
-				const { kernel, checkpoints } = runtime;
+				live.cells += 1;
+				clearTimeout(live.idle);
+				const { kernel, checkpoints } = live.runtime;
 
-				const candidates = await api.commit((tx) => checkpointIds(tx, api.conversationId), context);
+				const state = await api.snapshot(IpythonStateDoc, conversationId, context);
+				const candidates = [...(state?.checkpoints ?? [])].reverse();
 				const notices = await checkpoints.sync(candidates, cwd, signal, () => {});
 				let streamed = "";
 
@@ -105,13 +128,13 @@ export default function ipython({ durable, events }: DurableHost) {
 					},
 				);
 
-				const checkpoint = checkpoints.save();
+				// Only a checkpoint that is on disk goes into the document.
+				const checkpoint = await checkpoints.saveNow(signal);
 
 				if (checkpoint !== undefined) {
-					await api.commit(
-						(tx) => tx.appendEntry(CheckpointEntry, api.conversationId, { data: { checkpoint } }),
-						context,
-					);
+					await api.commit(async (tx) => {
+						(await tx.doc(IpythonStateDoc, conversationId)).checkpoints.push(checkpoint);
+					}, context);
 				}
 
 				// Resets, restores and the truncation line are remarks for the model, which the harness renders after the output.
@@ -129,6 +152,12 @@ export default function ipython({ durable, events }: DurableHost) {
 					isError: data.status === "error",
 				};
 			} finally {
+				if (live) {
+					live.cells -= 1;
+
+					if (live.cells === 0 && !closing) armIdle(key, live);
+				}
+
 				events.emit("ipython:cell-end", { conversationId });
 			}
 		},
@@ -136,11 +165,18 @@ export default function ipython({ durable, events }: DurableHost) {
 
 	return {
 		extensions: [durable.defineExtension({ name: "pi-ipython", tools: [tool] })],
-		/** Waits for pending checkpoints, then stops every kernel, also when one of them fails to stop. */
+		/** Stops every kernel, idle stops in progress included, also when one of them fails to stop. */
 		close(): Promise<void> {
 			closing ??= (async () => {
-				const results = await Promise.allSettled([...runtimes.values()].map((runtime) => runtime.close()));
-				runtimes.clear();
+				for (const live of lives.values()) clearTimeout(live.idle);
+
+				const results = await Promise.allSettled([
+					...[...lives.values()].map((live) => live.runtime.close()),
+					...evictions,
+				]);
+
+				lives.clear();
+				evictions.clear();
 				const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 
 				if (errors.length > 0) throw new AggregateError(errors, "Some IPython kernels did not stop");
