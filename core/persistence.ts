@@ -265,12 +265,25 @@ export class Checkpoints {
 
 	/**
 	 * Saves the namespace after a cell and resolves with its checkpoint ID once the checkpoint is on disk. A failed save
-	 * resolves with `undefined` and is reported on the next sync; a cancelled save rejects.
+	 * resolves with `undefined` and is reported on the next sync; a cancelled save rejects. `held` is the newest
+	 * checkpoint that the caller has committed, or `null`. A save that does not resolve with an ID marks the namespace as
+	 * `held` again, so the next sync keeps the live namespace.
 	 */
-	saveNow(signal?: AbortSignal): Promise<string | undefined> {
+	saveNow(held: string | null, signal?: AbortSignal): Promise<string | undefined> {
 		if (!this.enabled) return Promise.resolve(undefined);
 
-		return this.enqueue(() => this.persist(randomUUID(), signal));
+		return this.enqueue(async () => {
+			let id: string | undefined;
+
+			try {
+				id = await this.persist(randomUUID(), signal);
+
+				return id;
+			} finally {
+				// Fails after a lost kernel, which is fine: the next kernel restores `held`.
+				if (id === undefined) await this.call("accept", [held]).catch(() => {});
+			}
+		});
 	}
 
 	private async persist(id: string, signal?: AbortSignal): Promise<string | undefined> {

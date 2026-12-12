@@ -129,7 +129,7 @@ export default function ipython({ durable, events }: DurableHost, { idleTimeoutM
 				);
 
 				// Only a checkpoint that is on disk goes into the document.
-				const checkpoint = await checkpoints.saveNow(signal);
+				const checkpoint = await checkpoints.saveNow(candidates[0] ?? null, signal);
 
 				if (checkpoint !== undefined) {
 					await api.commit(async (tx) => {

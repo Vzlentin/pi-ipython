@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -10,7 +10,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import * as durable from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import ipython from "../durable/index.ts";
-import { preserveEnvironment } from "./helpers.mjs";
+import { preserveEnvironment, waitFor } from "./helpers.mjs";
 
 const context = BACKGROUND_CONTEXT;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-ipython-durable-")));
@@ -26,6 +26,18 @@ const models = createModels();
 models.setProvider(faux.provider);
 
 const store = join(root, "session.sqlite");
+const manifests = join(root, "cache", "pi-ipython", "checkpoints", "manifests");
+
+/** The adapter's document, read by its kind, to check which checkpoints a conversation holds. */
+const IpythonStateDoc = durable.defineDoc({
+	kind: "pi-ipython.state",
+	version: 1,
+	scope: "conversation",
+	history: "rewindable",
+	fork: "asOf",
+	initial: () => ({ checkpoints: [] }),
+});
+
 let turns = 0;
 
 /** `[event name, conversation ID]` for every ipython event on the host bus, in order. */
@@ -122,6 +134,10 @@ async function openHost(options) {
 
 	return {
 		conversation,
+		/** The checkpoint IDs in the document of `conversationId`, oldest first. */
+		async checkpoints(conversationId = conversation.id) {
+			return (await harness.snapshot(IpythonStateDoc, conversationId, context))?.checkpoints ?? [];
+		},
 		async close() {
 			try {
 				await harness.close(context);
@@ -140,19 +156,20 @@ function assertPaired(from, id) {
 	]);
 }
 
-/** One model turn that runs `code` as a call of `tool`; returns the call's result as the model saw it. */
-async function cell(conversation, code, tool = "ipython") {
+/** Starts one model turn that runs `code` as a call of `tool`; returns its submission. */
+async function submitCell(conversation, code, tool = "ipython") {
 	faux.setResponses([
 		fauxAssistantMessage(fauxToolCall(tool, { code }), { stopReason: "toolUse" }),
 		fauxAssistantMessage("done"),
 	]);
 	turns += 1;
 
-	const submission = await conversation.submit(
-		{ type: "input", content: `turn ${turns}`, requestId: `turn-${turns}` },
-		context,
-	);
+	return conversation.submit({ type: "input", content: `turn ${turns}`, requestId: `turn-${turns}` }, context);
+}
 
+/** One model turn that runs `code` as a call of `tool`; returns the call's result as the model saw it. */
+async function cell(conversation, code, tool = "ipython") {
+	const submission = await submitCell(conversation, code, tool);
 	const settled = await submission.wait(context);
 	assert.equal(settled.status, "done", `turn ${turns} was not answered: ${settled.reason ?? ""}`);
 	const page = await conversation.entries({}, 20, undefined, context);
@@ -322,8 +339,97 @@ try {
 		await host.close();
 	}
 
+	// A failed save keeps the live namespace, and the document gets only the checkpoints that are on disk.
+	host = await openHost();
+
+	try {
+		await cell(host.conversation, "a = 1");
+		const before = await host.checkpoints();
+		chmodSync(manifests, 0o500);
+		let unsaved;
+
+		try {
+			unsaved = await cell(host.conversation, "b = 2");
+		} finally {
+			chmodSync(manifests, 0o700);
+		}
+
+		assert.equal(unsaved.isError, false, unsaved.text);
+		assert.deepEqual(await host.checkpoints(), before, "a failed save adds no checkpoint to the document");
+		const live = await cell(host.conversation, "print(a, b)");
+		assert.equal(live.isError, false, live.text);
+		assert.match(live.text, /^1 2$/m, "a failed save leaves the live namespace alone");
+		assert.doesNotMatch(live.text, /ipython_state_restored/);
+		assert.match(live.text, /checkpoint for the previous cell was not saved/, "the next cell reports the failed save");
+	} finally {
+		await host.close();
+	}
+
+	// After a failed save, the next successful save is committed, and a new kernel or a fork restores from it.
+	host = await openHost();
+
+	try {
+		await cell(host.conversation, "c = 1");
+		chmodSync(manifests, 0o500);
+
+		try {
+			await cell(host.conversation, "d = 2");
+		} finally {
+			chmodSync(manifests, 0o700);
+		}
+
+		const saved = await cell(host.conversation, "e = 3");
+		const newest = (await host.checkpoints()).at(-1);
+		assert.ok(existsSync(join(manifests, `${newest}.json`)), "the document's newest checkpoint is on disk");
+		const fork = await host.conversation.fork(saved.entryId, { ownership: { kind: "ownerless" } }, context);
+		const forked = await cell(fork, "print(c, d, e)");
+		assert.match(forked.text, /<ipython_state_restored>/);
+		assert.doesNotMatch(forked.text, /newest checkpoint on this branch was unavailable/);
+		assert.match(forked.text, /^1 2 3$/m, "the fork restores the checkpoint saved after the failure");
+	} finally {
+		await host.close();
+	}
+
+	host = await openHost();
+
+	try {
+		const reopened = await cell(host.conversation, "print(c, d, e)");
+		assert.match(reopened.text, /<ipython_state_restored>/);
+		assert.match(reopened.text, /^1 2 3$/m, "a new kernel restores the checkpoint saved after the failure");
+	} finally {
+		await host.close();
+	}
+
+	// A save that the abort of its turn cancels keeps the live namespace for the next cell.
+	host = await openHost();
+
+	try {
+		await cell(host.conversation, "f = 1");
+		const ready = join(root, "save-ready");
+
+		const delayed = `import pathlib as _pathlib, time as _time
+class DelayedSave:
+    def __reduce__(self):
+        _pathlib.Path(${JSON.stringify(ready)}).touch()
+        while True:
+            _time.sleep(0.025)
+delayed = DelayedSave()
+g = 2`;
+
+		const submission = await submitCell(host.conversation, delayed);
+		await waitFor(() => existsSync(ready));
+		await host.conversation.abort(context);
+		await submission.wait(context);
+		const next = await cell(host.conversation, "del delayed\nprint(f, g)");
+		assert.equal(next.isError, false, next.text);
+		assert.match(next.text, /^1 2$/m, "a cancelled save leaves the live namespace alone");
+		assert.doesNotMatch(next.text, /ipython_state_restored/);
+	} finally {
+		await host.close();
+	}
+
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, long output and nested calls passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, long output, nested calls, failed save and cancelled save passed",
 	);
 } finally {
 	restoreEnvironment();

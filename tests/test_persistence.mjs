@@ -528,7 +528,7 @@ print('saved')`);
 		await runKernel(awaited.kernel, delayedSerialization(awaitedReady, awaitedRelease), awaitedRoot);
 		let savedId;
 
-		const saving = awaited.checkpoints.saveNow().then((id) => {
+		const saving = awaited.checkpoints.saveNow(null).then((id) => {
 			savedId = id;
 		});
 
@@ -543,6 +543,28 @@ print('saved')`);
 		await saving;
 		assert.match(savedId, /^[0-9a-f-]{36}$/);
 		assert.equal(existsSync(join(store(process.env.XDG_CACHE_HOME), "manifests", `${savedId}.json`)), true);
+
+		// A cancelled save keeps the live namespace: the next sync on the same committed checkpoint restores nothing.
+		const cancelReady = join(awaitedRoot, "cancel-ready");
+
+		await runKernel(
+			awaited.kernel,
+			`${delayedSerialization(cancelReady, join(awaitedRoot, "never-released"))}\nlive_after_cancel = 5`,
+			awaitedRoot,
+		);
+
+		const controller = new AbortController();
+		const cancelled = awaited.checkpoints.saveNow(savedId, controller.signal);
+		await waitFor(() => existsSync(cancelReady));
+		controller.abort();
+		await assert.rejects(cancelled, /cancelled/);
+		const notices = await awaited.checkpoints.sync([savedId], awaitedRoot, undefined, () => {});
+		assert.deepEqual(notices, [], "a cancelled save must not make the next sync restore");
+
+		assert.equal(
+			(await runKernel(awaited.kernel, "del delayed\nprint(live_after_cancel)", awaitedRoot)).result.output.trim(),
+			"5",
+		);
 	} finally {
 		await awaited.close();
 	}
@@ -656,5 +678,5 @@ print('saved')`);
 }
 
 console.log(
-	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, GC, awaited save, security, UUID validation, permissions and opt-out passed",
+	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, GC, awaited save, cancelled save, security, UUID validation, permissions and opt-out passed",
 );
