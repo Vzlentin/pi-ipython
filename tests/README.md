@@ -14,6 +14,10 @@
 - `test_pi_events.mjs` drives the extension through a real Pi `AgentSession` with a faux model: `ipython:cell-start` before the cell runs and `ipython:cell-end` after it, with the ID of the tool call, for a cell that succeeds, a Python exception, and an abort during the cell followed by a cell that uses the same kernel. It also checks that a listener runs another tool through the `ctx` of `cell-start` while the cell runs, and gets the result of that tool before the cell ends: the listener writes the result to a file, and the cell prints that file.
 - `test_checkpoint_limits.mjs` covers protocol-5 buffers, nested and rebound functions, live-resource refusal, 64 MiB value and 256 MiB cell limits, content-addressed disk use, recovery after a hung restore, deletion of an unpickler that ignores interrupts after it kills the kernel, and three such values exhausting the restore attempts while the next cell is still checkpointed.
 
+- `test_install.mjs` exports the committed HEAD with `git archive` to a temporary directory, with no `node_modules`, and checks that `npm install --omit=dev` exits 0 there. It does not see uncommitted changes. It uses the npm registry, so it is not part of `npm test`. Run it with `npm run test:install`. CI runs it in the `install` job.
+
+Lint also checks the import boundaries in `.oxlintrc.json`. Files in `core/` and `durable/` import `@earendil-works/*` packages and `typebox` as types only, and no file imports `librlm`.
+
 A missing extension-owned interpreter is provisioned through `uv` by the first kernel test. `npm run test:persistence` runs the three persistence-focused files.
 
 Do not add tests that match source strings, pin method names, import spellings, or merely restate compiler success. Test public boundaries with independent inputs and observable failure recovery.

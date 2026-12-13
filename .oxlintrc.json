@@ -17,6 +17,17 @@
 	"jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
 	"rules": {
 		"oxc/no-accumulating-spread": "error",
+		"no-restricted-imports": [
+			"error",
+			{
+				"patterns": [
+					{
+						"group": ["librlm", "librlm/**"],
+						"message": "RLM lives in @vzlentin/harness. This package must not import librlm."
+					}
+				]
+			}
+		],
 		"anti-slop/no-array-filter-map": "error",
 		"anti-slop/no-reduce-accumulator-copy": "error",
 		"anti-slop/no-chained-type-assertions": "error",
@@ -40,6 +51,27 @@
 		{
 			"files": ["core/kernel-runtime.ts", "core/persistence.ts"],
 			"rules": { "anti-slop/no-runtime-typeof": ["error", { "allowInTypeGuards": true }] }
+		},
+		{
+			"files": ["core/**", "durable/**"],
+			"rules": {
+				"no-restricted-imports": [
+					"error",
+					{
+						"patterns": [
+							{
+								"group": ["librlm", "librlm/**"],
+								"message": "RLM lives in @vzlentin/harness. This package must not import librlm."
+							},
+							{
+								"group": ["@earendil-works/*", "@earendil-works/*/**", "typebox", "typebox/**"],
+								"allowTypeImports": true,
+								"message": "core/ and durable/ import Pi packages and typebox as types only. The host passes the modules in."
+							}
+						]
+					}
+				]
+			}
 		}
 	]
 }
