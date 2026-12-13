@@ -362,16 +362,24 @@ const blobs = (base = cache) => join(realpathSync(base), "pi-ipython", "blobs");
 function createHost(check = () => {}) {
 	const records = [];
 	const kills = new Map();
+	let killReads = 0;
 
 	return {
 		records,
+		get killReads() {
+			return killReads;
+		},
 		read: async () => records.at(-1),
 		async commit(record) {
 			check(record);
 			records.push(record);
 		},
 		kills: {
-			get: async (key) => kills.get(key) ?? 0,
+			read: async () => {
+				killReads += 1;
+
+				return kills;
+			},
 			count: async (key) => void kills.set(key, (kills.get(key) ?? 0) + 1),
 		},
 	};
@@ -585,7 +593,8 @@ print('saved')`);
 		await core.close();
 	}
 
-	// A missing blob gives one line for its name, and the other names restore.
+	// A missing blob gives one line for its name, and the other names restore. A restore reads kill counts once per pass,
+	// and skips reading them for an empty record.
 	core = createRuntime({ events: { emit: () => {} } }, coreRoot);
 
 	try {
@@ -594,10 +603,22 @@ print('saved')`);
 		rmSync(join(coreBlobs(), record.entries.second_name.blob));
 		await core.close();
 		core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+		const readsBeforeRestore = coreHost.killReads;
 		const restored = await runCore("print(first_name, 'second_name' in globals())");
+		assert.equal(
+			coreHost.killReads - readsBeforeRestore,
+			1,
+			"restoring multiple entries reads kill counts once per pass",
+		);
 		assert.equal(restored.execution.result.output.trim(), "first False");
 		assert.match(restored.notices[0], /first_name/);
 		assert.match(restored.notices[0], /Not restored: [^]*second_name \(expired from the cache, run its cell again\)/);
+
+		// Restoring an empty record (e.g. a branch with no cells yet) skips reading kill counts.
+		const readsBeforeEmpty = coreHost.killReads;
+		const emptyHost = { ...coreHost, read: async () => undefined };
+		await core.state.sync(emptyHost, coreRoot, undefined, () => {});
+		assert.equal(coreHost.killReads, readsBeforeEmpty, "restoring an empty record does not read kill counts");
 	} finally {
 		await core.close();
 	}
@@ -640,7 +661,7 @@ stuck.v = 7`);
 		await waitFor(() => existsSync(stuckReady));
 		controller.abort();
 		await assert.rejects(cancelled);
-		assert.equal(await coreHost.kills.get(stuckBlob), 0, "a user cancel does not count a kill");
+		assert.equal((await coreHost.kills.read()).get(stuckBlob) ?? 0, 0, "a user cancel does not count a kill");
 		writeFileSync(stuckRelease, "release");
 		const restored = await runCore("print(stuck.v)");
 		assert.equal(restored.execution.result.output.trim(), "7");

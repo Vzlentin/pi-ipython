@@ -108,7 +108,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 		read: async () => newestRecord(ctx.sessionManager.getBranch()),
 		commit: async (record) => onCommit(record),
 		kills: {
-			get: async (key) => kills.get(key) ?? 0,
+			read: async () => kills,
 			count: async (key) => void kills.set(key, (kills.get(key) ?? 0) + 1),
 		},
 	});

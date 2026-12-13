@@ -152,8 +152,10 @@ export default function ipython(
 						}, context);
 					},
 					kills: {
-						async get(key) {
-							return (await api.snapshot(IpythonKillsDoc, conversationId, context))?.counts[key] ?? 0;
+						async read() {
+							const counts = (await api.snapshot(IpythonKillsDoc, conversationId, context))?.counts;
+
+							return new Map(counts ? Object.entries(counts) : undefined);
 						},
 						async count(key) {
 							await api.commit(async (tx) => {

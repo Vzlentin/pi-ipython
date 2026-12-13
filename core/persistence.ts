@@ -37,7 +37,7 @@ export interface StateHost {
 	read(): Promise<StateRecord | undefined>;
 	commit(record: StateRecord): Promise<void>;
 	readonly kills: {
-		get(key: string): Promise<number>;
+		read(): Promise<ReadonlyMap<string, number>>;
 		count(key: string): Promise<void>;
 	};
 }
@@ -321,36 +321,39 @@ export class KernelState {
 		const skipped = { ...record?.skipped };
 		const entries = Object.entries(record?.entries ?? {});
 
-		// Modules first, so that values whose classes live in them can load.
-		entries.sort(([, a], [, b]) => Number(a.kind === "value") - Number(b.kind === "value"));
+		if (entries.length > 0) {
+			// Modules first, so that values whose classes live in them can load.
+			entries.sort(([, a], [, b]) => Number(a.kind === "value") - Number(b.kind === "value"));
+			const kills = await host.kills.read();
 
-		for (const [name, entry] of entries) {
-			const key = killKey(entry);
+			for (const [name, entry] of entries) {
+				const key = killKey(entry);
 
-			if ((await host.kills.get(key)) >= KILL_LIMIT) {
-				skipped[name] = `loading it killed the kernel ${KILL_LIMIT} times; run its cell again`;
-				continue;
-			}
-
-			let reason: JsonValue | undefined;
-
-			try {
-				reason = await this.call("load", [name, entry], { timeoutMs: LOAD_TIMEOUT_MS, signal });
-			} catch (error) {
-				// A cancel can kill a kernel that ignores the interrupt; that is not a kill by the value.
-				if (signal?.aborted) throw error;
-
-				if (error instanceof KernelLostError) {
-					await host.kills.count(key);
-
-					return KILLED;
+				if ((kills.get(key) ?? 0) >= KILL_LIMIT) {
+					skipped[name] = `loading it killed the kernel ${KILL_LIMIT} times; run its cell again`;
+					continue;
 				}
 
-				reason = `restore failed: ${errorText(error)}`;
-			}
+				let reason: JsonValue | undefined;
 
-			if (reason === null) restored.push(name);
-			else skipped[name] = isString(reason) ? reason : "restore failed: invalid reply";
+				try {
+					reason = await this.call("load", [name, entry], { timeoutMs: LOAD_TIMEOUT_MS, signal });
+				} catch (error) {
+					// A cancel can kill a kernel that ignores the interrupt; that is not a kill by the value.
+					if (signal?.aborted) throw error;
+
+					if (error instanceof KernelLostError) {
+						await host.kills.count(key);
+
+						return KILLED;
+					}
+
+					reason = `restore failed: ${errorText(error)}`;
+				}
+
+				if (reason === null) restored.push(name);
+				else skipped[name] = isString(reason) ? reason : "restore failed: invalid reply";
+			}
 		}
 
 		await this.call("accept", [record?.id ?? null], { signal });
