@@ -85,8 +85,9 @@ export default function ipython(
 	});
 
 	const lives = new Map<string, Live>();
-	// The results of cells that the abort of their turn interrupted, by tool task, until the afterTool hook takes them.
-	const interrupted = new Map<string, Durable.ToolExecutionResult>();
+	// The result of the last cell that the abort of its turn interrupted, for each conversation, until the abort handler's
+	// afterTool hook takes it. One entry for each conversation at most; the next cell of the conversation drops it.
+	const interrupted = new Map<string, { taskId: string; result: Durable.ToolExecutionResult }>();
 	// Closes of idle kernels; a failed one stays here so that close() reports it.
 	const evictions = new Set<Promise<void>>();
 	let closing: Promise<void> | undefined;
@@ -119,6 +120,7 @@ export default function ipython(
 			if (closing) throw new Error("IPython runtime is shutting down");
 			const { conversationId } = api;
 			const key = String(conversationId);
+			interrupted.delete(key);
 			events.emit("ipython:cell-start", { conversationId, api, context });
 
 			let live: Live | undefined;
@@ -195,7 +197,7 @@ export default function ipython(
 
 				// pi-durable drops what an aborted call returns and writes its result from the slot, so the hook below
 				// puts this one back.
-				if (signal?.aborted) interrupted.set(String(api.taskId), result);
+				if (signal?.aborted) interrupted.set(key, { taskId: String(api.taskId), result });
 
 				return result;
 			} finally {
@@ -213,17 +215,18 @@ export default function ipython(
 	// Gives the model the output, the interrupt notice and the details of a cell that the abort of its turn interrupted,
 	// in place of the slot's partial output. The harness diagnostics stay last, so the model still sees the abort.
 	const keepInterrupted = durable.hook(durable.ToolTask, {
-		afterTool(call, result, api) {
-			if (call.name !== "ipython" || !result.diagnostics?.some((diagnostic) => diagnostic.code === "aborted")) {
-				return undefined;
-			}
+		afterTool(_call, result, api) {
+			const key = String(api.conversationId);
+			const kept = interrupted.get(key);
 
-			const kept = interrupted.get(String(api.taskId));
+			// The run's own afterTool pass comes first and has no "aborted" diagnostic; the abort handler's pass comes after.
+			const aborted = result.diagnostics?.some((diagnostic) => diagnostic.code === "aborted");
 
-			if (!kept) return undefined;
-			interrupted.delete(String(api.taskId));
+			if (kept?.taskId !== String(api.taskId) || !aborted) return undefined;
 
-			return { ...kept, diagnostics: [...(kept.diagnostics ?? []), ...(result.diagnostics ?? [])] };
+			interrupted.delete(key);
+
+			return { ...kept.result, diagnostics: [...(kept.result.diagnostics ?? []), ...(result.diagnostics ?? [])] };
 		},
 	});
 
@@ -241,6 +244,7 @@ export default function ipython(
 
 				lives.clear();
 				evictions.clear();
+				interrupted.clear();
 				const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 
 				if (errors.length > 0) throw new AggregateError(errors, "Some IPython kernels did not stop");
