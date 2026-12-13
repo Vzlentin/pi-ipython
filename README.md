@@ -55,7 +55,7 @@ The tool takes one parameter, `code`: a Python or IPython cell. Each cell runs i
 
 Matplotlib always uses the inline backend, even when `MPLBACKEND` is set.
 
-When you cancel a cell, the kernel gets SIGINT. If the cell stops within 3 seconds, the result gives its partial output and the kernel keeps its state. If not, the kernel and its child processes are killed, and the next cell starts on a new kernel with the last checkpoint.
+When you cancel a cell, the kernel gets SIGINT. If the cell stops within 3 seconds, the result gives its partial output and the kernel keeps its state. If not, the kernel and its child processes are killed, and the next cell starts on a new kernel with the last checkpoint. An abort of the turn cancels the running cell in the same way, in Pi and in pi-durable hosts.
 
 The kernel stops within 5 seconds after Pi exits, also when Pi is killed. On a normal exit, pending checkpoints get up to 10 seconds to finish. A hard exit can lose the last one.
 
@@ -121,6 +121,7 @@ Each name is saved on its own, so two names for one object come back as two obje
 When something goes wrong:
 
 - A failed or cancelled save does not change the live kernel. The next result reports a failed save.
+- A cell that an abort interrupts saves no checkpoint. The next cell on the same kernel keeps its names. After a restart, an idle stop or a branch move, the last saved checkpoint comes back without them.
 - A branch with no cells goes back to the startup state of the kernel.
 - When the saved value of a name is not in the cache, the restore gives one line for that name, and the other names restore.
 - Each name loads in its own call, with a limit of 10 seconds. A load that fails or times out gives one line for that name.

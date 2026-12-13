@@ -358,7 +358,15 @@ export class KernelState {
 		return restoreNotice(record, restored, skipped);
 	}
 
-	/** Writes the blobs, commits the next record, and marks the namespace with the ID of the committed record. */
+	/**
+	 * Writes the blobs, commits the next record, and marks the namespace with the ID of the committed record.
+	 *
+	 * After the abort of the turn, the snapshot rejects at once, nothing is committed, and the namespace keeps the ID of
+	 * the record restored before the cell. So the next cell on the live kernel keeps the live namespace, the interrupted
+	 * cell's names included, with no restore. The save does not try to commit there: pi-durable refuses a commit on an
+	 * aborted context and after the abort mark of the task, and a cancel must stop a snapshot that hangs. An idle stop or
+	 * a restart before the next saved cell restores the last committed record, without those names.
+	 */
 	private async save(host: StateHost, record: StateRecord | undefined, signal: AbortSignal | undefined) {
 		let held = record?.id ?? null;
 

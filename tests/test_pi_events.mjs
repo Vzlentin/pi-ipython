@@ -154,13 +154,27 @@ try {
 		["end", raised.result.toolCallId, true],
 	]);
 
-	// An abort during the cell ends it, and the next cell runs on the same kernel.
-	const aborted = await turn("import time\nkept = 7\ntime.sleep(60)", {
-		whileRunning: async () => {
-			await waitFor(() => existsSync(ranMarker), 60_000);
-			await session.abort();
+	// An abort during the cell ends it with its output so far, and the next cell runs on the same kernel and keeps its names.
+	const printed = join(root, "printed");
+
+	const aborted = await turn(
+		`import time\nprint("before abort")\nkept = 7\nopen(${JSON.stringify(printed)}, "w").close()\ntime.sleep(60)`,
+		{
+			whileRunning: async () => {
+				await waitFor(() => existsSync(printed), 60_000);
+				await session.abort();
+			},
 		},
-	});
+	);
+
+	assert.equal(aborted.result.isError, true);
+	assert.match(text(aborted.result), /^before abort$/m, "the result has the output so far");
+	assert.match(
+		text(aborted.result),
+		/interrupted, kernel state preserved/,
+		"the result is the cell's interrupted result",
+	);
+	assert.equal(aborted.result.details?.status, "error", "the cell returned its result and did not throw");
 
 	assert.deepEqual(
 		aborted.events.map(([name, id]) => [name, id]),

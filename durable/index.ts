@@ -85,6 +85,8 @@ export default function ipython(
 	});
 
 	const lives = new Map<string, Live>();
+	// The results of cells that the abort of their turn interrupted, by tool task, until the afterTool hook takes them.
+	const interrupted = new Map<string, Durable.ToolExecutionResult>();
 	// Closes of idle kernels; a failed one stays here so that close() reports it.
 	const evictions = new Set<Promise<void>>();
 	let closing: Promise<void> | undefined;
@@ -183,13 +185,19 @@ export default function ipython(
 				if (header) diagnostics.push({ severity: "info", code: "output_truncated", message: header });
 				const text = data.output || (data.status === "error" && describeError(execution.result.error)) || "[no output]";
 
-				return {
-					output: [{ type: "text", text }, ...figures],
+				const result = {
+					output: [{ type: "text" as const, text }, ...figures],
 					structuredOutput: data,
 					details: { status: data.status, kernelReset: execution.kernelReset, truncated: data.truncated },
 					diagnostics,
 					isError: data.status === "error",
 				};
+
+				// pi-durable drops what an aborted call returns and writes its result from the slot, so the hook below
+				// puts this one back.
+				if (signal?.aborted) interrupted.set(String(api.taskId), result);
+
+				return result;
 			} finally {
 				if (live) {
 					live.cells -= 1;
@@ -202,8 +210,25 @@ export default function ipython(
 		},
 	});
 
+	// Gives the model the output, the interrupt notice and the details of a cell that the abort of its turn interrupted,
+	// in place of the slot's partial output. The harness diagnostics stay last, so the model still sees the abort.
+	const keepInterrupted = durable.hook(durable.ToolTask, {
+		afterTool(call, result, api) {
+			if (call.name !== "ipython" || !result.diagnostics?.some((diagnostic) => diagnostic.code === "aborted")) {
+				return undefined;
+			}
+
+			const kept = interrupted.get(String(api.taskId));
+
+			if (!kept) return undefined;
+			interrupted.delete(String(api.taskId));
+
+			return { ...kept, diagnostics: [...(kept.diagnostics ?? []), ...(result.diagnostics ?? [])] };
+		},
+	});
+
 	return {
-		extensions: [durable.defineExtension({ name: "pi-ipython", tools: [tool] })],
+		extensions: [durable.defineExtension({ name: "pi-ipython", tools: [tool], hooks: [keepInterrupted] })],
 		/** Stops every kernel, idle stops in progress included, also when one of them fails to stop. */
 		close(): Promise<void> {
 			closing ??= (async () => {

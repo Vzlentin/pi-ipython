@@ -573,6 +573,59 @@ g = 2`;
 		await host.close();
 	}
 
+	// A cell that the abort of its turn interrupts returns its own result with the output so far, and the next cell keeps
+	// its names. The idle stop still ends the kernel after it, and the next kernel restores the committed record.
+	host = await openHost({ idleTimeoutMs: 1_500 });
+
+	try {
+		const pid = Number((await cell(host.conversation, "import os\nx = 1\nprint(os.getpid())")).text.match(/^\d+$/m)[0]);
+		const ready = join(root, "abort-ready");
+
+		const submission = await submitCell(
+			host.conversation,
+			`import pathlib, time
+print("before abort")
+y = 2
+pathlib.Path(${JSON.stringify(ready)}).touch()
+time.sleep(60)`,
+		);
+
+		await waitFor(() => existsSync(ready));
+		await host.conversation.abort(context);
+		await submission.wait(context);
+		const page = await host.conversation.entries({}, 20, undefined, context);
+		const entry = page.items.find((item) => durable.ToolResultEntry.is(item));
+		const [message] = entry.model;
+		const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+		const codes = entry.data.diagnostics.map((diagnostic) => diagnostic.code);
+		assert.match(text, /^before abort$/m, "the result has the output so far");
+		assert.match(text, /interrupted, kernel state preserved/, "the result is the cell's interrupted result");
+		assert.equal(message.isError, true);
+		assert.equal(message.details?.status, "error", "the result has the cell's details");
+		assert.ok(codes.includes("aborted"), "the model still sees the abort");
+		assert.ok(!codes.includes("tool_error"), "the cell did not throw");
+
+		const next = await cell(host.conversation, "print(x, y)");
+		assert.equal(next.isError, false, next.text);
+		assert.match(next.text, /^1 2$/m, "the next cell keeps the names of the interrupted cell");
+		assert.doesNotMatch(next.text, /ipython_state_restored/);
+
+		await waitFor(() => {
+			try {
+				process.kill(pid, 0);
+
+				return false;
+			} catch {
+				return true;
+			}
+		});
+		const restored = await cell(host.conversation, "print(x, y)");
+		assert.match(restored.text, /<ipython_state_restored>/, "the idle stop ended the kernel after the abort");
+		assert.match(restored.text, /^1 2$/m, "the next kernel restores the record of the cell after the abort");
+	} finally {
+		await host.close();
+	}
+
 	// A value whose load kills the kernel each time is skipped after two kills. The kills document keeps the count, so a
 	// reopened store and a fork skip it with no kill, and its blob stays.
 	host = await openHost();
@@ -650,7 +703,7 @@ g = 2`;
 	}
 
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save, kill counts and host cache limits passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save, interrupted cell, kill counts and host cache limits passed",
 	);
 } finally {
 	restoreEnvironment();
