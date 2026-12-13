@@ -9,5 +9,6 @@
 		"skipLibCheck": true,
 		"types": ["node"]
 	},
-	"include": ["extensions/**/*.ts", "core/**/*.ts", "durable/**/*.ts"]
+	"include": ["extensions/**/*.ts", "core/**/*.ts", "durable/**/*.ts", "tools/oxlint/rules"],
+	"exclude": ["tools/oxlint/rules/anti-slop"]
 }

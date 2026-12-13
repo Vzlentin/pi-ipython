@@ -12,9 +12,12 @@
 		".pi/**",
 		".roo/**",
 		".windsurf/**",
-		"tools/oxlint/anti-slop/**"
+		"tools/oxlint/rules/anti-slop/**"
 	],
-	"jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
+	"jsPlugins": [
+		{ "name": "anti-slop", "specifier": "./tools/oxlint/rules/anti-slop/index.ts" },
+		{ "name": "local", "specifier": "./tools/oxlint/rules/index.ts" }
+	],
 	"rules": {
 		"oxc/no-accumulating-spread": "error",
 		"no-restricted-imports": [
@@ -45,7 +48,12 @@
 		"anti-slop/no-unsafe-dictionary-type": "error",
 		"anti-slop/no-widen-then-assert": "error",
 		"anti-slop/require-readable-spacing": "error",
-		"anti-slop/require-safety-comment-for-type-assertion": "error"
+		"anti-slop/require-safety-comment-for-type-assertion": "error",
+		"local/no-breadcrumbs": "error",
+		"local/no-focused-or-skipped-tests": "error",
+		"local/no-outer-read-in-commit": "error",
+		"local/no-ts-or-lint-suppression": "error",
+		"local/one-transaction-per-commit": "error"
 	},
 	"overrides": [
 		{
@@ -67,6 +75,22 @@
 								"group": ["@earendil-works/*", "@earendil-works/*/**", "typebox", "typebox/**"],
 								"allowTypeImports": true,
 								"message": "core/ and durable/ import Pi packages and typebox as types only. The host passes the modules in."
+							}
+						]
+					}
+				]
+			}
+		},
+		{
+			"files": ["tools/oxlint/rules/**"],
+			"rules": {
+				"no-restricted-imports": [
+					"error",
+					{
+						"patterns": [
+							{
+								"group": ["**", "!@oxlint/plugins", "!node:*", "!node:*/**", "!./*"],
+								"message": "A rule in tools/oxlint/rules/ imports only @oxlint/plugins, Node built-ins and the files of its folder."
 							}
 						]
 					}

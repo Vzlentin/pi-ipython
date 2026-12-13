@@ -30,8 +30,9 @@
 		"test:output": "node --no-warnings --import ./tests/isolated-cache.mjs tests/test_output.mjs",
 		"test:durable": "npm run build && node --no-warnings --import ./tests/isolated-cache.mjs tests/test_durable.mjs",
 		"test:pi": "node --no-warnings --import ./tests/isolated-cache.mjs tests/test_pi_events.mjs && node --no-warnings --import ./tests/isolated-cache.mjs tests/test_pi_sessions.mjs",
+		"test:lint": "node --no-warnings tests/test_oxlint_rules.mjs",
 		"test:install": "node --no-warnings tests/test_install.mjs",
-		"test:suites": "npm run test:output && npm run test:kernel && npm run test:persistence && npm run test:durable && npm run test:pi",
+		"test:suites": "npm run test:lint && npm run test:output && npm run test:kernel && npm run test:persistence && npm run test:durable && npm run test:pi",
 		"test": "npm run lint && npm run typecheck && npm run test:suites"
 	},
 	"pi": {
