@@ -6,10 +6,14 @@ import { environmentDir, PYTHON_PATH as python } from "../core/python.ts";
 import { createKernel, execShim, preserveEnvironment, runKernel } from "./helpers.mjs";
 
 const environment = dirname(dirname(python));
+
+// The test changes its environment, so it runs only in the temporary cache of tests/isolated-cache.mjs.
+assert.ok(environment.startsWith(tmpdir()), `${environment} is not in a temporary cache`);
+
 const sitePackages = join(environment, "lib", "python3.12", "site-packages");
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-ipython-provision-")));
 const restoreEnvironment = preserveEnvironment("PATH", "UV_OFFLINE", "UV_NO_CACHE");
-const kernels = Array.from({ length: 7 }, () => createKernel());
+const kernels = Array.from({ length: 8 }, () => createKernel());
 const day = 24 * 60 * 60 * 1000;
 const unused = join(dirname(environment), `pi-ipython-test-unused-${process.pid}`);
 const recent = join(dirname(environment), `pi-ipython-test-recent-${process.pid}`);
@@ -47,6 +51,16 @@ const start = async (kernel) => {
 };
 
 try {
+	// The first start in an empty cache provisions the environment.
+	const provisioning = [];
+
+	const initial = await runKernel(kernels[7], "import xlsxwriter; print('xlsxwriter')", cwd, {
+		onProgress: (message) => provisioning.push(message),
+	});
+
+	assert.equal(initial.result.output, "xlsxwriter\n");
+	assert.ok(provisioning.some((message) => message.startsWith("Provisioning")));
+
 	// An environment that drifted from uv.lock is synced again before the kernel starts, also by two hosts at once.
 	// The sync keeps packages that are not in uv.lock.
 	installExtra();
@@ -130,5 +144,5 @@ try {
 }
 
 console.log(
-	"provision: concurrent hosts sync drift and keep extra packages, a synced environment is kept, a missing uv, a failed sync and a cancelled sync recover, a start renews its environment and deletes unused ones, each uv.lock has its own directory",
+	"provision: an empty cache provisions, concurrent hosts sync drift and keep extra packages, a synced environment is kept, a missing uv, a failed sync and a cancelled sync recover, a start renews its environment and deletes unused ones, each uv.lock has its own directory",
 );

@@ -19,7 +19,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { cacheLimits, createRuntime } from "../core/persistence.ts";
-import { PYTHON_PATH } from "../core/python.ts";
+import { PYTHON_PATH, syncEnvironment } from "../core/python.ts";
 import { createExtensionHarness, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
 
 function delayedSerialization(ready, release) {
@@ -381,6 +381,9 @@ const valueBlobs = (record) => Object.values(record.entries).flatMap((entry) => 
 
 const startup = (event) =>
 	event.startupCode.push("import threading\nbaseline_lock = threading.Lock()\nstartup_value = 99");
+
+// The spawned hosts link the Python environment of this process, so it must exist before the first host starts.
+await syncEnvironment(undefined, () => {});
 
 const manager = SessionManager.inMemory(root);
 let extension = createExtensionHarness({ root, sessionManager: manager, startup });

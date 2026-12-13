@@ -17,6 +17,17 @@
 	"jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
 	"rules": {
 		"oxc/no-accumulating-spread": "error",
+		"no-restricted-imports": [
+			"error",
+			{
+				"patterns": [
+					{
+						"group": ["librlm", "librlm/**"],
+						"message": "RLM lives in @vzlentin/harness. This package must not import librlm."
+					}
+				]
+			}
+		],
 		"anti-slop/no-array-filter-map": "error",
 		"anti-slop/no-reduce-accumulator-copy": "error",
 		"anti-slop/no-chained-type-assertions": "error",
@@ -48,6 +59,10 @@
 					"error",
 					{
 						"patterns": [
+							{
+								"group": ["librlm", "librlm/**"],
+								"message": "RLM lives in @vzlentin/harness. This package must not import librlm."
+							},
 							{
 								"group": ["@earendil-works/*", "@earendil-works/*/**", "typebox", "typebox/**"],
 								"allowTypeImports": true,
