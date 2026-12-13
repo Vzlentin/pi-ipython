@@ -11,13 +11,24 @@
 	"engines": {
 		"node": ">=22.19.0"
 	},
+	"exports": {
+		"./durable": "./dist/durable/index.js"
+	},
+	"files": [
+		"core/",
+		"durable/",
+		"extensions/",
+		"dist/"
+	],
 	"scripts": {
+		"build": "node --no-warnings tools/build.mjs",
+		"prepare": "npm run build",
 		"lint": "biome check . && oxlint --deny-warnings",
 		"typecheck": "tsc -p tsconfig.json",
 		"test:kernel": "node --no-warnings tests/test_kernel.mjs && node --no-warnings tests/test_protocol.mjs && node --no-warnings tests/test_cells.mjs --kernel && node --no-warnings tests/test_headstart.mjs && node --no-warnings tests/test_provision.mjs",
 		"test:persistence": "node --no-warnings tests/test_persistence.mjs && node --no-warnings tests/test_branches.mjs && node --no-warnings tests/test_checkpoint_limits.mjs",
 		"test:output": "node --no-warnings tests/test_output.mjs",
-		"test:durable": "node --no-warnings tests/test_durable.mjs",
+		"test:durable": "npm run build && node --no-warnings tests/test_durable.mjs",
 		"test:pi": "node --no-warnings tests/test_pi_events.mjs && node --no-warnings tests/test_pi_sessions.mjs",
 		"test:install": "node --no-warnings tests/test_install.mjs",
 		"test:suites": "npm run test:output && npm run test:kernel && npm run test:persistence && npm run test:durable && npm run test:pi",

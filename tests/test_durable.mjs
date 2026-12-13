@@ -18,6 +18,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import * as durable from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import emitted from "pi-ipython/durable";
 import ipython from "../durable/index.ts";
 import { preserveEnvironment, waitFor } from "./helpers.mjs";
 
@@ -116,8 +117,8 @@ const STRUCTURED_OUTPUT = {
 	},
 };
 
-/** A host process: a Harness over the store, with the ipython extension installed from its pi-durable entry. */
-async function openHost(options) {
+/** A host process: a Harness over the store, with the ipython extension that `factory` builds. */
+async function openHost(options, factory = ipython) {
 	const events = new EventEmitter();
 
 	for (const name of ["ipython:cell-start", "ipython:cell-end", "ipython:kernel-starting"]) {
@@ -146,7 +147,7 @@ async function openHost(options) {
 			.catch(() => {})
 			.finally(() => writeFileSync(`${marker}.done`, ""));
 	});
-	const tool = ipython({ durable, ai: hostAi, events }, options);
+	const tool = factory({ durable, ai: hostAi, events }, options);
 	const [ipythonTool] = tool.extensions[0].tools;
 	assert.deepEqual(ipythonTool.parameters, PARAMETERS);
 	assert.deepEqual(ipythonTool.structuredOutputSchema, STRUCTURED_OUTPUT);
@@ -702,8 +703,19 @@ time.sleep(60)`,
 		await host.close();
 	}
 
+	// The emitted JS of the package export runs a cell like the TS source.
+	host = await openHost(undefined, emitted);
+
+	try {
+		const result = await cell(host.conversation, "print(6 * 7)");
+		assert.equal(result.isError, false);
+		assert.match(result.text, /^42$/m);
+	} finally {
+		await host.close();
+	}
+
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save, interrupted cell, kill counts and host cache limits passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save, interrupted cell, kill counts, host cache limits and the emitted export passed",
 	);
 } finally {
 	restoreEnvironment();

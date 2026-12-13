@@ -1,7 +1,7 @@
 // Installs the committed HEAD like a user does: no node_modules, no dev dependencies.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,7 +21,8 @@ try {
 	const install = spawnSync("npm", ["install", "--omit=dev"], { cwd: directory, encoding: "utf8" });
 
 	assert.equal(install.status, 0, `npm install --omit=dev failed:\n${install.stdout}\n${install.stderr}`);
-	console.log("npm install --omit=dev passed on a clean export of HEAD");
+	assert.ok(existsSync(join(directory, "dist", "durable", "index.js")), "the prepare build emits the durable export");
+	console.log("npm install --omit=dev passed on a clean export of HEAD and emitted the durable export");
 } finally {
 	rmSync(directory, { force: true, recursive: true });
 }

@@ -211,12 +211,14 @@ Hosts that run agents on [pi-durable](https://www.npmjs.com/package/@earendil-wo
 "piDurable": { "extensions": ["./durable/index.ts"] }
 ```
 
+Node does not strip types from files under `node_modules`. For hosts that install the package there, the `pi-ipython/durable` export gives the same tool as JS. The `prepare` script builds it into `dist/` with Node's own type stripping, so the build needs no dev dependency. npm runs `prepare` when it installs the package from Git. pnpm runs it for a Git dependency only when `allowBuilds` in `pnpm-workspace.yaml` allows that dependency. The export has no type declarations.
+
 The host passes in its own pi-durable and pi-ai modules and its event bus, so the package loads no second copy of either:
 
 ```ts
 import * as ai from "@earendil-works/pi-ai";
 import * as durable from "@earendil-works/pi-durable";
-import ipython from "pi-ipython/durable/index.ts";
+import ipython from "pi-ipython/durable";
 
 const tool = ipython({ durable, ai, events });
 for (const extension of tool.extensions) registry.install(extension);
