@@ -6,12 +6,17 @@ private blob directory. This is branch recovery, not an artifact format.
 The host keeps the records that name the blobs. This module writes the blobs,
 loads one entry at a time, and keeps the token of the record that the namespace
 holds. Module globals describe this kernel and die with it: its startup names,
-its storage, and that token.
+its storage, its cache limits, and that token.
+
+The time of last use of a blob is its mtime. Each snapshot and each load renews
+the blobs that it names, and each snapshot then expires the cache. That time is
+the only fact: there is no reference count.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import importlib
 import io
@@ -20,6 +25,7 @@ import re
 import socket
 import stat
 import sys
+import time
 import types
 import uuid
 from pathlib import Path
@@ -30,18 +36,22 @@ VALUE_LIMIT = 64 * 1024 * 1024
 TOTAL_LIMIT = 256 * 1024 * 1024
 EXPIRED = "expired from the cache, run its cell again"
 _BLOB = re.compile(r"[0-9a-f]{64}")
+RECENT_SECONDS = 60 * 60
 _PARTIAL = object()
 _shell = None
 _baseline: set[str] = set()
 _blobs: Path | None = None
 _storage_error: str | None = None
+_max_age: float
+_max_bytes: int
 _held: object = None
 
 
-def initialize(shell, directory: str):
+def initialize(shell, directory: str, max_age_seconds: float, max_bytes: int):
     """Run once per kernel, after all other startup code. Storage problems are reported by snapshot and load."""
-    global _shell, _baseline, _blobs, _storage_error
+    global _shell, _baseline, _blobs, _storage_error, _max_age, _max_bytes
     _shell = shell
+    _max_age, _max_bytes = max_age_seconds, max_bytes
     _baseline = set(shell.user_ns) | set(shell.user_ns_hidden)
     try:
         fd = _directory_fd(Path(directory))
@@ -57,11 +67,17 @@ def initialize(shell, directory: str):
     _blobs = Path(directory) / "pi-ipython" / "blobs"
 
 
-def _private(fd: int, name: str, kind=stat.S_ISDIR):
-    info = os.fstat(fd)
+def _check(info: os.stat_result, name: str, kind):
     if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        os.close(fd)
         raise ValueError(f"refusing unsafe, unowned or non-private checkpoint path: {name}")
+
+
+def _private(fd: int, name: str, kind=stat.S_ISDIR):
+    try:
+        _check(os.fstat(fd), name, kind)
+    except ValueError:
+        os.close(fd)
+        raise
     return fd
 
 
@@ -93,7 +109,8 @@ def _open(directory: int, name: str, flags: int):
 @contextlib.contextmanager
 def _store():
     # Every file operation is relative to the descriptor pinned here. Blobs are written by atomic
-    # rename under their content digest, so concurrent kernels need no lock.
+    # rename under their content digest. A flock on this descriptor keeps the expiry of one kernel
+    # from deleting a blob that another kernel checks, renews, writes or reads.
     if _blobs is None:
         raise RuntimeError(f"checkpoint storage unavailable: {_storage_error or 'not initialized'}")
     fd = _private(_directory_fd(_blobs), str(_blobs))
@@ -101,6 +118,15 @@ def _store():
         yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def _locked(directory: int, operation: int):
+    fcntl.flock(directory, operation)
+    try:
+        yield
+    finally:
+        fcntl.flock(directory, fcntl.LOCK_UN)
 
 
 def _atomic_write(directory: int, name: str, data):
@@ -122,6 +148,7 @@ def _read(directory: int, name: str, limit: int):
         if os.fstat(file.fileno()).st_size > limit:
             raise ValueError(f"checkpoint file exceeds {limit} bytes")
         data = file.read(limit + 1)
+        os.utime(file.fileno())
     if len(data) > limit:
         raise ValueError(f"checkpoint file exceeds {limit} bytes")
     return data
@@ -213,13 +240,48 @@ def snapshot():
             # A write error is a storage problem, not a problem of the value, so it fails the snapshot.
             data = buffer.getbuffer()
             digest = hashlib.sha256(data).hexdigest()
-            try:
-                os.close(_open(blobs, digest, os.O_RDONLY))
-            except FileNotFoundError:
-                _atomic_write(blobs, digest, data)
+            with _locked(blobs, fcntl.LOCK_SH):
+                try:
+                    fd = _open(blobs, digest, os.O_RDONLY)
+                except FileNotFoundError:
+                    _atomic_write(blobs, digest, data)
+                else:
+                    try:
+                        os.utime(fd)
+                    finally:
+                        os.close(fd)
             total += writer.size
             entries[name] = {"kind": "value", "blob": digest, "bytes": writer.size}
+        with _locked(blobs, fcntl.LOCK_EX):
+            _expire(blobs, {entry["blob"] for entry in entries.values() if entry["kind"] == "value"})
         return {"cell": max(0, _shell.execution_count - 1), "entries": entries, "skipped": skipped}
+
+
+def _expire(blobs: int, named: set[str]):
+    # One pass from the oldest blob: delete a blob not used within the age limit, and a blob not used
+    # within the last hour while the cache is above the size limit.
+    now = time.time()
+    total, candidates = 0, []
+    with os.scandir(blobs) as found:
+        names = [entry.name for entry in found if _BLOB.fullmatch(entry.name)]
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=blobs, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        total += info.st_size
+        if name not in named:
+            candidates.append((info.st_mtime, name, info))
+    candidates.sort()
+    for used, name, info in candidates:
+        if now - used > _max_age or (total > _max_bytes and now - used >= RECENT_SECONDS):
+            _unlink(blobs, name, info)
+            total -= info.st_size
+
+def _unlink(blobs: int, name: str, info: os.stat_result):
+    _check(info, name, stat.S_ISREG)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=blobs)
 
 
 def holds(token: str | None):
@@ -250,7 +312,7 @@ def load(name: str, entry: dict):
         if entry.get("kind") == "module" and isinstance(entry.get("module"), str):
             value = importlib.import_module(entry["module"])
         elif entry.get("kind") == "value" and isinstance(entry.get("blob"), str) and _BLOB.fullmatch(entry["blob"]):
-            with _store() as blobs:
+            with _store() as blobs, _locked(blobs, fcntl.LOCK_SH):
                 try:
                     data = _read(blobs, entry["blob"], VALUE_LIMIT)
                 except FileNotFoundError:

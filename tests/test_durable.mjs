@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -608,8 +617,40 @@ g = 2`;
 		await host.close();
 	}
 
+	// A bad cache limit fails when the host builds the tool, not at the first cell.
+	assert.throws(() => ipython({ durable, ai, events: new EventEmitter() }, { cache: { maxBytes: 0 } }), RangeError);
+
+	// A host sets the cache limits. A blob that they expire gives one line for its name, and the other names restore.
+	host = await openHost({ cache: { maxAgeMs: 24 * 60 * 60 * 1000 } });
+	let expiring;
+	let expired;
+
+	try {
+		await cell(host.conversation, "aged = 'aged value'");
+		expired = join(blobs, (await host.record()).entries.aged.blob);
+		expiring = await cell(host.conversation, "fresh = 'fresh value'");
+		const time = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		utimesSync(expired, time, time);
+		await cell(host.conversation, "del aged");
+		assert.equal(existsSync(expired), false, "the next snapshot deletes a blob older than the host's age limit");
+	} finally {
+		await host.close();
+	}
+
+	host = await openHost();
+
+	try {
+		const fork = await host.conversation.fork(expiring.entryId, { ownership: { kind: "ownerless" } }, context);
+		const restored = await cell(fork, "print(fresh, 'aged' in globals())");
+		assert.match(restored.text, /^fresh value False$/m);
+		assert.equal(restored.text.match(/expired from the cache/g)?.length, 1);
+		assert.match(restored.text, /aged \(expired from the cache, run its cell again\)/);
+	} finally {
+		await host.close();
+	}
+
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save and kill counts passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save, kill counts and host cache limits passed",
 	);
 } finally {
 	restoreEnvironment();

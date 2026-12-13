@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createRuntime } from "../core/persistence.ts";
+import { cacheLimits, createRuntime } from "../core/persistence.ts";
 import { PYTHON_PATH } from "../core/python.ts";
 import { createExtensionHarness, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
 
@@ -597,6 +597,16 @@ print('saved')`);
 		assert.match(restored.notices[0], /Not restored: [^]*second_name \(expired from the cache, run its cell again\)/);
 	} finally {
 		await core.close();
+	}
+
+	// The cache limits are checked once, when they are parsed.
+	for (const limits of [
+		{ maxAgeMs: 0 },
+		{ maxBytes: -1 },
+		{ maxBytes: Number.POSITIVE_INFINITY },
+		{ maxAgeMs: Number.NaN },
+	]) {
+		assert.throws(() => cacheLimits(limits), RangeError);
 	}
 
 	// A cancel during a load that ignores the interrupt kills the kernel, but it is not a kill by the value.

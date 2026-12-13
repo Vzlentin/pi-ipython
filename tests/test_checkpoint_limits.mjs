@@ -1,5 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	lutimesSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -19,7 +34,9 @@ try {
 
 	try {
 		await kernel.start(root, undefined, () => {});
-		await kernel.evaluate(`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(base)})`);
+		await kernel.evaluate(
+			`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(base)}, 86400, 2 * 1024 ** 3)`,
+		);
 
 		const setup = await runKernel(
 			kernel,
@@ -105,6 +122,89 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 		);
 	} finally {
 		await kernel.shutdown();
+	}
+
+	// Each snapshot renews the blobs that it names and expires the others: first by age, then the least recently used
+	// above the size limit, never a blob used in the last hour.
+	const expiryBase = join(root, "expiry");
+	mkdirSync(expiryBase, { mode: 0o700 });
+	const expiryBlobs = join(expiryBase, "pi-ipython", "blobs");
+	const expiry = createKernel();
+	const save = () => expiry.evaluate("__import__('pi_ipython_state').snapshot()");
+	const hours = 60 * 60 * 1000;
+
+	/** Writes a private file of `size` bytes with a blob name, used `ago` milliseconds ago; returns its path. */
+	const blob = (label, size, ago) => {
+		const path = join(expiryBlobs, createHash("sha256").update(label).digest("hex"));
+		writeFileSync(path, Buffer.alloc(size), { mode: 0o600 });
+		age(path, ago);
+
+		return path;
+	};
+
+	const age = (path, ago) => {
+		const time = new Date(Date.now() - ago);
+		utimesSync(path, time, time);
+	};
+
+	try {
+		await expiry.start(root, undefined, () => {});
+		await expiry.evaluate(
+			`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(expiryBase)}, 86400, 3000)`,
+		);
+
+		await runKernel(expiry, "v = 'live value'", root);
+		const first = await save();
+		const live = join(expiryBlobs, first.entries.v.blob);
+		age(live, 48 * hours);
+		const old = blob("old", 10, 48 * hours);
+		const oldest = blob("oldest", 2000, 5 * hours);
+		const older = blob("older", 1000, 3 * hours);
+		await save();
+		assert.equal(existsSync(old), false, "a blob older than the age limit is deleted");
+		assert.equal(existsSync(live), true, "a blob that the snapshot names is not deleted");
+		assert.ok(Date.now() - statSync(live).mtimeMs < hours, "the snapshot renews the blobs that it names");
+		assert.equal(existsSync(oldest), false, "the size rule deletes the least recently used blob first");
+		assert.equal(existsSync(older), true, "the size rule stops under the limit");
+
+		const recent = blob("recent", 4000, hours / 6);
+		const middle = blob("middle", 500, 2 * hours);
+		await save();
+		assert.equal(existsSync(older), false);
+		assert.equal(existsSync(middle), false);
+		assert.equal(existsSync(recent), true, "a blob used in the last hour stays above the size limit");
+
+		// A load renews its blob, so the next snapshot keeps it.
+		rmSync(recent);
+		await runKernel(expiry, "w = 'loaded value'", root);
+		const entry = (await save()).entries.w;
+		const loaded = join(expiryBlobs, entry.blob);
+		await runKernel(expiry, "del w", root);
+		age(loaded, 48 * hours);
+		const payload = JSON.stringify(JSON.stringify(["w", entry]));
+
+		assert.equal(
+			await expiry.evaluate(`__import__('pi_ipython_state').load(*__import__('json').loads(${payload}))`),
+			null,
+		);
+
+		await runKernel(expiry, "del w", root);
+		await save();
+		assert.equal(existsSync(loaded), true, "a load renews the time of last use");
+
+		// Expiry refuses to delete a symlink or a file that other users can read, and the snapshot fails.
+		const linked = join(expiryBlobs, createHash("sha256").update("linked").digest("hex"));
+		symlinkSync(live, linked);
+		lutimesSync(linked, new Date(0), new Date(0));
+		await assert.rejects(save(), /refusing unsafe/);
+		assert.equal(lstatSync(linked).isSymbolicLink(), true);
+		rmSync(linked);
+		const shared = blob("shared", 10, 48 * hours);
+		chmodSync(shared, 0o644);
+		await assert.rejects(save(), /refusing unsafe/);
+		assert.equal(existsSync(shared), true);
+	} finally {
+		await expiry.shutdown();
 	}
 
 	// A hung unpickler is interrupted after its load deadline; the other names restore on the same kernel.
@@ -225,5 +325,5 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 }
 
 console.log(
-	"checkpoint limits: buffers, rebound functions, live resources, per-value/total caps, dedup, hung load, second chance after one kill and skip after two kills passed",
+	"checkpoint limits: buffers, rebound functions, live resources, per-value/total caps, dedup, hung load, second chance after one kill, skip after two kills, cache expiry by age and size, renewal by load and refused unsafe unlinks passed",
 );

@@ -126,6 +126,14 @@ function stateBase(): string {
 	return realpathSync(base);
 }
 
+/** The limits of the blob cache. Each snapshot deletes the blobs that the age limit expires, then the least recently used blobs above the size limit. */
+export interface CacheLimits {
+	/** Time since the last use after which a blob is deleted. The default is 30 days. */
+	readonly maxAgeMs?: number;
+	/** Cache size above which the least recently used blobs are deleted. The default is 2 GiB. */
+	readonly maxBytes?: number;
+}
+
 export interface Runtime {
 	kernel: KernelRuntime;
 	state: KernelState;
@@ -133,13 +141,31 @@ export interface Runtime {
 	close(): Promise<void>;
 }
 
+/** Applies the default cache limits, and checks that each limit is a positive finite number. */
+export function cacheLimits({
+	maxAgeMs = 30 * 24 * 60 * 60 * 1000,
+	maxBytes = 2 * 1024 ** 3,
+}: CacheLimits = {}): Required<CacheLimits> {
+	for (const [name, limit] of Object.entries({ maxAgeMs, maxBytes })) {
+		if (!(Number.isFinite(limit) && limit > 0)) throw new RangeError(`${name} must be a positive finite number`);
+	}
+
+	return { maxAgeMs, maxBytes };
+}
+
 /** Creates the kernel and its state procedure, enabled unless `cwd` opts out. */
-export function createRuntime(host: KernelHost, cwd: string): Runtime {
+export function createRuntime(
+	host: KernelHost,
+	cwd: string,
+	{ maxAgeMs, maxBytes }: Required<CacheLimits> = cacheLimits(),
+): Runtime {
 	const enabled = persistenceEnabled(cwd);
 
 	// Runs after all other startup code, so names supplied by extensions are never saved.
 	const startupCode = enabled
-		? [`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(stateBase())})`]
+		? [
+				`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(stateBase())}, ${maxAgeMs / 1000}, ${maxBytes})`,
+			]
 		: [];
 
 	const kernel = new KernelRuntime(host, startupCode);

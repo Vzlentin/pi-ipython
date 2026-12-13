@@ -127,7 +127,7 @@ When something goes wrong:
 - A cancelled restore runs again with the next cell.
 - When a value kills the kernel during a restore, the restore runs again on a new kernel. The first kill gives the value a second chance. After the second kill, the restore skips the value with one line. Pi keeps these counts in memory until the session ends. The saved value stays in the cache.
 
-Saved values are in `${XDG_CACHE_HOME:-~/.cache}/pi-ipython/blobs/`, one cache for the machine, and each value is stored once. The extension does not delete them yet.
+Saved values are in `${XDG_CACHE_HOME:-~/.cache}/pi-ipython/blobs/`, one cache for the machine, and each value is stored once. Each save and each restore renews the time of last use of the values that it names. After each save, the extension deletes the values not used for 30 days, then the least recently used values until the cache is under 2 GiB. The size rule never deletes a value used in the last hour, or a value that the save names. A deleted value gives the line "expired from the cache, run its cell again", and the other names restore.
 
 To turn checkpoints off, set an environment variable:
 
@@ -226,7 +226,7 @@ await tool.close();
 
 Differences from Pi:
 
-- Each conversation gets its own kernel, in the working directory of the conversation. A kernel with no cell for 5 minutes stops. Its saved full-output files go with it. `ipython(host, { idleTimeoutMs })` sets another time.
+- Each conversation gets its own kernel, in the working directory of the conversation. A kernel with no cell for 5 minutes stops. Its saved full-output files go with it. `ipython(host, { idleTimeoutMs })` sets another time. `ipython(host, { cache: { maxAgeMs, maxBytes } })` sets other limits for the blob cache.
 - Each cell waits until its saved values are on disk. Then it commits its record to `pi-ipython.state`, a rewindable document of the conversation. A fork reads the document as of its fork entry. A fork, a store that opens again after a crash, or the next kernel after an idle stop, restores the record of its own history.
 - The kernel kills of each value are in `pi-ipython.kills`, a document of the conversation that keeps only its latest value. A fork starts with the counts of its parent.
 - Kernel resets, restore notes and the truncation line are diagnostics, which the host shows after the output.

@@ -14,7 +14,15 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { CELL_PARAMETERS, CELL_RESULT_SCHEMA, cellResult, DESCRIPTION } from "../core/cell.ts";
 import { describeError, KERNEL_STARTING_EVENT, type KernelStartingEvent } from "../core/kernel-runtime.ts";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES } from "../core/output.ts";
-import { createRuntime, isStateRecord, type Runtime, type StateHost, type StateRecord } from "../core/persistence.ts";
+import {
+	type CacheLimits,
+	cacheLimits,
+	createRuntime,
+	isStateRecord,
+	type Runtime,
+	type StateHost,
+	type StateRecord,
+} from "../core/persistence.ts";
 
 type Context = Parameters<Durable.ToolExecutionApi["agent"]>[0];
 
@@ -37,6 +45,8 @@ export interface DurableHost {
 export interface DurableOptions {
 	/** How long a conversation's kernel stays alive with no cell running. The default is 5 minutes. */
 	readonly idleTimeoutMs?: number;
+	/** The limits of the blob cache, which is one for the machine. The defaults are 30 days and 2 GiB. */
+	readonly cache?: CacheLimits;
 }
 
 /** The kernel of one conversation, with the count of its cells in progress, nested calls included. */
@@ -46,7 +56,12 @@ interface Live {
 	idle?: ReturnType<typeof setTimeout>;
 }
 
-export default function ipython({ durable, events }: DurableHost, { idleTimeoutMs = 300_000 }: DurableOptions = {}) {
+export default function ipython(
+	{ durable, events }: DurableHost,
+	{ idleTimeoutMs = 300_000, cache }: DurableOptions = {},
+) {
+	const limits = cacheLimits(cache);
+
 	// The committed state record of the conversation. A fork reads it as of its fork entry.
 	const IpythonStateDoc = durable.defineDoc<{ record: StateRecord | null }>({
 		kind: "pi-ipython.state",
@@ -113,7 +128,7 @@ export default function ipython({ durable, events }: DurableHost, { idleTimeoutM
 					const emit = (name: typeof KERNEL_STARTING_EVENT, data: KernelStartingEvent) =>
 						events.emit(name, Object.assign(data, { conversationId }));
 
-					live = { runtime: createRuntime({ events: { emit } }, cwd), cells: 0 };
+					live = { runtime: createRuntime({ events: { emit } }, cwd, limits), cells: 0 };
 					lives.set(key, live);
 				}
 
