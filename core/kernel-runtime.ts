@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { formatSize, partialText, stripAnsi } from "./output.ts";
-import { CORE_DIR, PYTHON_PATH, syncEnvironment } from "./python.ts";
+import { CORE_DIR, PYTHON_PATH, renewEnvironment, syncEnvironment } from "./python.ts";
 
 const BRIDGE_PATH = join(CORE_DIR, "bridge.py");
 
@@ -403,6 +403,7 @@ export class KernelRuntime {
 		signal: AbortSignal | undefined,
 		onProgress: (message: string) => void,
 	): Promise<void> {
+		renewEnvironment();
 		await this.ensureRuntime(signal, onProgress);
 		const waits: Promise<unknown>[] = [];
 

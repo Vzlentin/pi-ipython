@@ -119,7 +119,7 @@ try {
 	const command = calls.find((args) => args[1] === "run")[3];
 	assert.match(
 		command,
-		/; \/bin\/cat '[^']+'; exec 'env' 'JUPYTER_PATH=[^']+\/core\/\.python\/share\/jupyter' 'uv' 'tool' 'run' .*'--from' 'euporie==2\.10\.4' 'euporie-console' '--connection-file' /,
+		/; \/bin\/cat '[^']+'; exec 'env' 'JUPYTER_PATH=[^']+\/pi-ipython\/python\/[0-9a-f]{16}\/share\/jupyter' 'uv' 'tool' 'run' .*'--from' 'euporie==2\.10\.4' 'euporie-console' '--connection-file' /,
 	);
 	assert.match(
 		command,

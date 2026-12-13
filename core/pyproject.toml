@@ -1,4 +1,4 @@
-# The Python environment of the kernel and the bridge. uv installs it in .python from uv.lock.
+# The Python environment of the kernel and the bridge. uv installs it from uv.lock in the user cache.
 [project]
 name = "pi-ipython-core"
 version = "0"

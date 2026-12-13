@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { errorText, type JsonValue, type KernelHost, KernelRuntime } from "./kernel-runtime.ts";
+import { cacheBase } from "./python.ts";
 
 const RESTORE_TIMEOUT_MS = 10_000;
 const SAVE_TIMEOUT_MS = 60_000;
@@ -93,7 +93,7 @@ function persistenceEnabled(cwd: string): boolean {
 
 /** Creates and resolves the cache base once; the kernel refuses symlinks below it. */
 function checkpointBase(): string {
-	const base = resolve(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"));
+	const base = cacheBase();
 	mkdirSync(base, { recursive: true });
 
 	return realpathSync(base);

@@ -3,7 +3,7 @@
 - This package has no RLM support and must not import librlm. RLM lives in `@vzlentin/harness`, which uses the `ipython:kernel-starting` event. Keep that payload's contract (`env`, `startupCode`, `waitFor`) stable.
 - No tautological tests. Assert externally observable behavior and failure recovery; do not assert source layout, method names, import spellings, or compiler success as runtime tests.
 - Keep the kernelspec override in `core/bridge.py`. It ensures the bridge and kernel use the same Python runtime.
-- Preserve the extension-owned Python 3.12 environment. `core/pyproject.toml` lists its packages and `core/uv.lock` pins them. After you change the list, run `uv lock --no-config` in `core/` and commit both files. Do not edit or commit `core/.python/`, `__pycache__`, or other provisioned artifacts.
+- Preserve the extension-owned Python 3.12 environment. `core/pyproject.toml` lists its packages and `core/uv.lock` pins them. After you change the list, run `uv lock --no-config` in `core/` and commit both files. uv provisions it in `~/.cache/pi-ipython/python/<hash of uv.lock>`, one directory per lock. Do not edit or commit `__pycache__` or other provisioned artifacts.
 - Treat cancellation, process-group reaping and kernel-reset reporting as one lifecycle. Changes in this area need coverage for cleanup and recovery, not only a successful execution check.
 - Run `npm test` for every code change. It starts with `npm run lint`.
 - Lint: oxlint with the anti-slop plugin, vendored in `tools/oxlint/anti-slop/` (see its `UPSTREAM.md`). Biome only formats and sorts imports. Outside data is checked with TypeBox schemas, not `typeof`.

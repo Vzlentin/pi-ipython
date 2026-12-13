@@ -41,7 +41,7 @@ pi install https://github.com/Vzlentin/pi-ipython
 
 The first `ipython` call creates the kernel's Python environment with uv, so it needs network access. After that, each session only checks the environment, offline.
 
-The environment is in `core/.python` inside the package. uv installs the packages of `core/pyproject.toml` at the versions in `core/uv.lock`. Packages that you add yourself stay.
+The environment is in `${XDG_CACHE_HOME:-~/.cache}/pi-ipython/python/<hash of core/uv.lock>`, so installs with the same `core/uv.lock` share it. A start deletes the environments there that no start used for 30 days. uv installs the packages of `core/pyproject.toml` at the versions in `core/uv.lock`. Packages that you add yourself stay.
 
 ## The `ipython` tool
 

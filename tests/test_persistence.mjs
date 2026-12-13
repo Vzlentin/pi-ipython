@@ -15,10 +15,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createRuntime } from "../core/persistence.ts";
+import { PYTHON_PATH } from "../core/python.ts";
 import { createExtensionHarness, createKernel, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
 
 function delayedSerialization(ready, release) {
@@ -44,9 +45,17 @@ function processExists(id, group = false) {
 	}
 }
 
+// A spawned host gets its own XDG_CACHE_HOME, so it links the Python environment of this process into that cache.
+function createHostRoot(hostRoot) {
+	const environment = dirname(dirname(PYTHON_PATH));
+	const environments = join(hostRoot, "cache", "pi-ipython", "python");
+	mkdirSync(environments, { recursive: true, mode: 0o700 });
+	symlinkSync(environment, join(environments, basename(environment)));
+}
+
 async function ownerDeath(base, mode) {
 	const hostRoot = join(base, `owner-death-${mode}`);
-	mkdirSync(hostRoot);
+	createHostRoot(hostRoot);
 	const ready = join(hostRoot, "ready");
 	const idsPath = join(hostRoot, "ids.json");
 	const release = join(hostRoot, "release");
@@ -94,7 +103,7 @@ runpy.run_path(${JSON.stringify(fileURLToPath(new URL("../core/bridge.py", impor
 	const hostCode = ["cleanup", "launch"].includes(mode)
 		? `
 import { spawn } from 'node:child_process';
-const bridge = spawn(${JSON.stringify(fileURLToPath(new URL("../core/.python/bin/python", import.meta.url)))}, ['-I', '-c', ${JSON.stringify(mode === "launch" ? stalledLaunch : stalledCleanup)}], {
+const bridge = spawn(${JSON.stringify(PYTHON_PATH)}, ['-I', '-c', ${JSON.stringify(mode === "launch" ? stalledLaunch : stalledCleanup)}], {
     detached: true, cwd: ${JSON.stringify(hostRoot)},
     env: { ...process.env, PI_IPYTHON_OWNER_PID: String(process.pid) },
     stdio: ['pipe', 'ignore', 'inherit'],
@@ -182,7 +191,7 @@ await closing;
 
 async function signalShutdown(base, mode) {
 	const hostRoot = join(base, `signal-${mode}`);
-	mkdirSync(hostRoot);
+	createHostRoot(hostRoot);
 	const ready = join(hostRoot, "ready");
 	const release = join(hostRoot, "release");
 	const idsPath = join(hostRoot, "ids.json");

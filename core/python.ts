@@ -1,15 +1,31 @@
 import { execFile } from "node:child_process";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-// pyproject.toml and uv.lock in this directory define the Python environment; uv installs it in .python.
+// pyproject.toml and uv.lock in this directory define the Python environment.
 export const CORE_DIR = dirname(fileURLToPath(import.meta.url));
-const PYTHON_DIR = join(CORE_DIR, ".python");
+const ENVIRONMENTS_DIR = join(cacheBase(), "pi-ipython", "python");
+const MAX_UNUSED_MS = 30 * 24 * 60 * 60 * 1000;
 const SYNC_TIMEOUT_MS = 6 * 60_000;
 const CHECK_TIMEOUT_MS = 15_000;
 const CANCELLED = "Python environment provisioning cancelled";
 const execFileAsync = promisify(execFile);
+
+/** The user cache directory: `$XDG_CACHE_HOME` when set, else `~/.cache`. It holds the Python environments and the checkpoints. */
+export function cacheBase(): string {
+	return resolve(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"));
+}
+
+/** The environment directory of a uv.lock content. Each lock content gets its own directory in the user cache. */
+export function environmentDir(lock: string | Uint8Array): string {
+	return join(ENVIRONMENTS_DIR, createHash("sha256").update(lock).digest("hex").slice(0, 16));
+}
+
+const PYTHON_DIR = environmentDir(readFileSync(join(CORE_DIR, "uv.lock")));
 
 export const PYTHON_PATH = join(PYTHON_DIR, "bin", "python");
 
@@ -21,6 +37,27 @@ function uv(args: string[], timeout: number, signal: AbortSignal | undefined) {
 	const env = { ...process.env, UV_PROJECT_ENVIRONMENT: PYTHON_DIR };
 
 	return execFileAsync("uv", args, { env, signal, timeout, maxBuffer: 16 * 1024 * 1024 });
+}
+
+/**
+ * Marks the Python environment as used now, and deletes the other environments that are not used for 30 days.
+ * The mtime of an environment directory is its time of last use. The renewal comes first, so the current
+ * environment is never old enough to delete. The directories are private, as the checkpoint store in the same
+ * cache requires.
+ */
+export function renewEnvironment(): void {
+	mkdirSync(PYTHON_DIR, { recursive: true, mode: 0o700 });
+	const now = new Date();
+	utimesSync(PYTHON_DIR, now, now);
+
+	for (const name of readdirSync(ENVIRONMENTS_DIR)) {
+		const path = join(ENVIRONMENTS_DIR, name);
+
+		// Another start can delete the same directory at the same time.
+		const stats = statSync(path, { throwIfNoEntry: false });
+
+		if (stats && now.getTime() - stats.mtimeMs > MAX_UNUSED_MS) rmSync(path, { recursive: true, force: true });
+	}
 }
 
 /**

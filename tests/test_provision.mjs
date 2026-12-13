@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { environmentDir, PYTHON_PATH as python } from "../core/python.ts";
 import { createKernel, execShim, preserveEnvironment, runKernel } from "./helpers.mjs";
 
-const python = fileURLToPath(new URL("../core/.python/bin/python", import.meta.url));
-const sitePackages = fileURLToPath(new URL("../core/.python/lib/python3.12/site-packages", import.meta.url));
+const environment = dirname(dirname(python));
+const sitePackages = join(environment, "lib", "python3.12", "site-packages");
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-ipython-provision-")));
 const restoreEnvironment = preserveEnvironment("PATH", "UV_OFFLINE", "UV_NO_CACHE");
-const kernels = [createKernel(), createKernel(), createKernel(), createKernel(), createKernel(), createKernel()];
+const kernels = Array.from({ length: 7 }, () => createKernel());
+const day = 24 * 60 * 60 * 1000;
+const unused = join(dirname(environment), `pi-ipython-test-unused-${process.pid}`);
+const recent = join(dirname(environment), `pi-ipython-test-recent-${process.pid}`);
+
+// Sets the time of last use of an environment directory to a number of days ago.
+const age = (path, days) => {
+	const time = new Date(Date.now() - days * day);
+	utimesSync(path, time, time);
+};
 
 // A package that is not in uv.lock, as an agent installs it. It is written by hand, so it needs no package index.
 const installExtra = () => {
@@ -76,13 +85,50 @@ try {
 	);
 
 	assert.deepEqual(await start(kernels[5]), { output: "xlsxwriter\n", provisioned: true });
+
+	// A start renews the time of last use of its environment, and deletes the other environments unused for 30 days.
+	mkdirSync(join(unused, "bin"), { recursive: true });
+	mkdirSync(recent);
+	age(unused, 31);
+	age(recent, 29);
+	age(environment, 31);
+	assert.deepEqual(await start(kernels[6]), { output: "xlsxwriter\n", provisioned: false });
+	assert.equal(existsSync(unused), false);
+	assert.equal(existsSync(recent), true);
+	assert.ok(Date.now() - statSync(environment).mtimeMs < day);
+
+	// Each kernel start renews it, also a restart of the same runtime.
+	age(environment, 31);
+	await assert.rejects(runKernel(kernels[6], "__import__('os')._exit(0)", cwd), /lost|stopped/);
+	assert.deepEqual(await start(kernels[6]), { output: "xlsxwriter\n", provisioned: false });
+	assert.ok(Date.now() - statSync(environment).mtimeMs < day);
+
+	// Each uv.lock content has its own environment directory, in the cache that XDG_CACHE_HOME names.
+	assert.notEqual(environmentDir("lock a"), environmentDir("lock b"));
+	assert.equal(dirname(environmentDir("lock a")), dirname(environmentDir("lock b")));
+
+	const located = await execShim(
+		process.execPath,
+		[
+			"--no-warnings",
+			"--input-type=module",
+			"--eval",
+			`import { PYTHON_PATH } from ${JSON.stringify(new URL("../core/python.ts", import.meta.url).href)}; console.log(PYTHON_PATH);`,
+		],
+		{ env: { ...process.env, XDG_CACHE_HOME: cwd } },
+	);
+
+	assert.equal(located.code, 0, located.stderr);
+	assert.match(located.stdout, new RegExp(`^${cwd}/pi-ipython/python/[0-9a-f]{16}/bin/python\n$`));
 } finally {
 	restoreEnvironment();
 	await Promise.all(kernels.map((kernel) => kernel.shutdown()));
 	await execShim("uv", ["pip", "uninstall", "--python", python, "pi-ipython-extra"]);
 	rmSync(cwd, { recursive: true, force: true });
+	rmSync(unused, { recursive: true, force: true });
+	rmSync(recent, { recursive: true, force: true });
 }
 
 console.log(
-	"provision: concurrent hosts sync drift and keep extra packages, a synced environment is kept, a missing uv, a failed sync and a cancelled sync recover",
+	"provision: concurrent hosts sync drift and keep extra packages, a synced environment is kept, a missing uv, a failed sync and a cancelled sync recover, a start renews its environment and deletes unused ones, each uv.lock has its own directory",
 );

@@ -1,5 +1,4 @@
 node_modules/
-core/.python/
 **/__pycache__/
 *.py[cod]
 .coverage
