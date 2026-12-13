@@ -16,29 +16,34 @@ import {
 	DESCRIPTION,
 	RESET_NOTICE,
 } from "../core/cell.ts";
-import { describeError, KernelLostError, type KernelRuntime } from "../core/kernel-runtime.ts";
+import { describeError, KernelLostError } from "../core/kernel-runtime.ts";
 import { partialText } from "../core/output.ts";
-import { createRuntime, type Runtime } from "../core/persistence.ts";
+import {
+	type CellRun,
+	createRuntime,
+	isStateRecord,
+	type Runtime,
+	type StateHost,
+	type StateRecord,
+} from "../core/persistence.ts";
 import { CellsView } from "./cells.ts";
 
 const CODEMODE_NOTE =
 	'In codemode scripts, a Python exception resolves with `status: "error"`; the call rejects when the kernel is lost. Pass data into a cell as a JSON string, for example `json.loads(${JSON.stringify(JSON.stringify(data))})`.';
 
-/** Custom entry type for checkpoints of cells that another tool ran, since Pi does not save their results. */
-const CHECKPOINT_ENTRY_TYPE = "ipython-checkpoint";
+/** Custom entry type for the state records of cells that another tool ran, since Pi does not save their results. */
+const STATE_ENTRY_TYPE = "ipython-state";
 
-/** Data of a checkpoint entry, and the part of an ipython result's details that names its checkpoint. */
-const CheckpointRef = Type.Object({ checkpoint: Type.String() });
+/** Data of a state entry, and the part of an ipython result's details that holds its record. */
+const RecordRef = Type.Object({ record: Type.Unknown() });
 
-/** The checkpoint IDs on `branch`, newest first. */
-function checkpointIds(branch: SessionEntry[]): string[] {
-	const ids: string[] = [];
-
+/** The newest valid state record on `branch`. */
+function newestRecord(branch: SessionEntry[]): StateRecord | undefined {
 	for (let index = branch.length - 1; index >= 0; index -= 1) {
 		const entry = branch[index];
 		let stored: unknown;
 
-		if (entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE) {
+		if (entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE) {
 			stored = entry.data;
 		} else if (
 			entry.type === "message" &&
@@ -48,10 +53,10 @@ function checkpointIds(branch: SessionEntry[]): string[] {
 			stored = entry.message.details;
 		}
 
-		if (Value.Check(CheckpointRef, stored)) ids.push(stored.checkpoint);
+		if (Value.Check(RecordRef, stored) && isStateRecord(stored.record)) return stored.record;
 	}
 
-	return ids;
+	return undefined;
 }
 
 /**
@@ -88,13 +93,26 @@ interface IpythonDetails {
 	kernelReset?: boolean;
 	truncated?: boolean;
 	fullOutputPath?: string;
-	checkpoint?: string;
+	record?: StateRecord;
 }
 
 export default function ipythonExtension(pi: ExtensionAPI) {
 	let runtime: (Runtime & { sigterm: () => void }) | undefined;
 	// Checkpoint notices from opening the console, delivered with the next result.
 	let undelivered: string[] = [];
+	// Kernel deaths for each value that a restore loaded, for this process. A Pi session has no store for them.
+	const kills = new Map<string, number>();
+
+	/** The host of one call: the records are on the session branch, and `commit` gives the record to `onCommit`. */
+	const stateHost = (ctx: ExtensionContext, onCommit: (record: StateRecord) => void): StateHost => ({
+		read: async () => newestRecord(ctx.sessionManager.getBranch()),
+		commit: async (record) => onCommit(record),
+		kills: {
+			get: async (key) => kills.get(key) ?? 0,
+			count: async (key) => void kills.set(key, (kills.get(key) ?? 0) + 1),
+		},
+	});
+
 	// Notices of cells that another tool ran, keyed by that tool's call until its result reaches the model.
 	const forwarded = new Map<string, string[]>();
 	const cells = new CellsView(pi);
@@ -142,11 +160,10 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 		}
 
 		try {
-			const { kernel, checkpoints } = getRuntime(ctx);
+			const { kernel, state } = getRuntime(ctx);
 			const progress = (message: string) => ctx.ui.notify(message, "info");
-			undelivered.push(
-				...(await checkpoints.sync(checkpointIds(ctx.sessionManager.getBranch()), ctx.cwd, ctx.signal, progress)),
-			);
+			const host = stateHost(ctx, () => {});
+			undelivered.push(...(await state.sync(host, ctx.cwd, ctx.signal, progress)));
 			const connectionFile = await kernel.getConnectionFile(ctx.cwd, ctx.signal, progress);
 			await cells.toggle(ctx.cwd, connectionFile);
 		} catch (error) {
@@ -170,7 +187,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 		onUpdate: AgentToolUpdateCallback<IpythonDetails> | undefined,
 		ctx: ExtensionToolContext,
 	): Promise<AgentToolResult<IpythonDetails>> => {
-		const { kernel, checkpoints } = getRuntime(ctx);
+		const { kernel, state } = getRuntime(ctx);
 		const transcript = ctx.mode === "tui" && process.env.HERDR_ENV === "1" ? cells : undefined;
 		transcript?.begin(params.code);
 		let latestOutput = "";
@@ -212,12 +229,15 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 			else if (!updateTimer) updateTimer = setTimeout(emitOutput, delay);
 		};
 
-		let execution: Awaited<ReturnType<KernelRuntime["execute"]>>;
-		let notices: string[];
+		let run: CellRun;
+		let record: StateRecord | undefined;
 
 		try {
-			notices = await checkpoints.sync(checkpointIds(ctx.sessionManager.getBranch()), ctx.cwd, signal, progress);
-			execution = await kernel.execute(toolCallId, params.code, ctx.cwd, signal, progress, output);
+			const host = stateHost(ctx, (committed) => {
+				record = committed;
+			});
+
+			run = await state.run(host, toolCallId, params.code, ctx.cwd, signal, progress, output);
 		} catch (error) {
 			if (error instanceof KernelLostError) forwarded.set(toolCallId, [RESET_NOTICE]);
 			transcript?.finish(`error: ${String(error)}`);
@@ -226,6 +246,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 			if (updateTimer) clearTimeout(updateTimer);
 		}
 
+		const { execution, notices } = run;
 		const { result, kernelReset } = execution;
 		const received = [...undelivered, ...notices];
 		const { data, header, figures } = cellResult(execution, received, (text) => kernel.saveOutput(text));
@@ -252,7 +273,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 			kernelReset,
 			truncated: data.truncated,
 			fullOutputPath: data.fullOutputPath,
-			checkpoint: checkpoints.save(),
+			record,
 		};
 
 		return {
@@ -288,8 +309,8 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 
 		if (event.toolName === "ipython" && event.parentToolCallId !== undefined) {
 			// Must be on the branch before the calling tool runs its next cell.
-			if (Value.Check(CheckpointRef, event.details)) {
-				pi.appendEntry(CHECKPOINT_ENTRY_TYPE, { checkpoint: event.details.checkpoint });
+			if (Value.Check(RecordRef, event.details) && isStateRecord(event.details.record)) {
+				pi.appendEntry(STATE_ENTRY_TYPE, { record: event.details.record });
 			}
 
 			if (Value.Check(ForwardedNotices, event.structuredContent)) notices.push(...event.structuredContent.notices);
@@ -313,6 +334,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 		const closing = runtime;
 		runtime = undefined;
 		forwarded.clear();
+		kills.clear();
 
 		try {
 			await closing?.close();

@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createRuntime } from "../core/persistence.ts";
 import { PYTHON_PATH } from "../core/python.ts";
-import { createExtensionHarness, createKernel, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
+import { createExtensionHarness, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
 
 function delayedSerialization(ready, release) {
 	return `
@@ -125,7 +125,10 @@ const harness = createExtensionHarness({
     startup: (event) => { if (${JSON.stringify(mode)} === 'startup') event.startupCode.push(${JSON.stringify(`${recordIds}\n${quietCell}`)}); },
 });
 await harness.cell(${JSON.stringify(recordIds)});
-await harness.cell(${JSON.stringify(code)});
+// The result of a cell waits for its save, which the checkpoint mode blocks.
+const pending = harness.cell(${JSON.stringify(code)});
+pending.catch(() => {});
+if (${JSON.stringify(mode)} !== 'checkpoint') await pending;
 await waitFor(() => existsSync(${JSON.stringify(ready)}));
 const closing = harness.shutdown();
 process.send('shutdown_started');
@@ -245,7 +248,8 @@ if (mode === 'restart') {
     await harness.cell('value = 42');
     await assert.rejects(harness.cell("__import__('os')._exit(0)"), /lost|stopped/);
 }
-await harness.cell(${JSON.stringify(delayedSerialization(ready, release))});
+// The result of this cell waits for its blocked save, so the host does not await it.
+harness.cell(${JSON.stringify(delayedSerialization(ready, release))}).catch(() => {});
 await waitFor(() => existsSync(${JSON.stringify(ready)}));
 if (mode !== 'initiating') {
     shutdown();
@@ -352,7 +356,28 @@ process.env.XDG_CACHE_HOME = cache;
 
 delete process.env.PI_IPYTHON_PERSISTENCE;
 
-const store = (base = cache) => join(realpathSync(base), "pi-ipython", "checkpoints");
+const blobs = (base = cache) => join(realpathSync(base), "pi-ipython", "blobs");
+
+/** A host for the core procedure, as a third host would write it. `check` runs inside each commit. */
+function createHost(check = () => {}) {
+	const records = [];
+	const kills = new Map();
+
+	return {
+		records,
+		read: async () => records.at(-1),
+		async commit(record) {
+			check(record);
+			records.push(record);
+		},
+		kills: {
+			get: async (key) => kills.get(key) ?? 0,
+			count: async (key) => void kills.set(key, (kills.get(key) ?? 0) + 1),
+		},
+	};
+}
+
+const valueBlobs = (record) => Object.values(record.entries).flatMap((entry) => (entry.blob ? [entry.blob] : []));
 
 const startup = (event) =>
 	event.startupCode.push("import threading\nbaseline_lock = threading.Lock()\nstartup_value = 99");
@@ -405,7 +430,8 @@ print('saved')`);
 	assert.match(setup.text, /saved/);
 	const saveReady = join(root, "save-ready");
 	const saveRelease = join(root, "save-release");
-	await extension.cell(`print(value)\n${delayedSerialization(saveReady, saveRelease)}`);
+	// The result of this cell waits for its save, which stays blocked until the release.
+	const blockedCell = extension.cell(`print(value)\n${delayedSerialization(saveReady, saveRelease)}`);
 	await waitFor(() => existsSync(saveReady));
 	let closed = false;
 
@@ -421,6 +447,7 @@ print('saved')`);
 	}
 
 	await closing;
+	await blockedCell;
 	extension = createExtensionHarness({ root, sessionManager: manager, startup });
 
 	const restored = await extension.cell(
@@ -441,27 +468,14 @@ print('saved')`);
 
 	// Store ownership and modes are externally visible security guarantees.
 	await extension.shutdown("reload");
-	const checkpointRoot = store();
+	const blobRoot = blobs();
 
-	for (const directory of [checkpointRoot, join(checkpointRoot, "blobs"), join(checkpointRoot, "manifests")]) {
-		assert.equal(lstatSync(directory).mode & 0o777, 0o700);
-	}
+	for (const directory of [dirname(blobRoot), blobRoot]) assert.equal(lstatSync(directory).mode & 0o777, 0o700);
+	assert.ok(readdirSync(blobRoot).length > 0);
 
-	for (const directory of [checkpointRoot, join(checkpointRoot, "blobs"), join(checkpointRoot, "manifests")]) {
-		for (const name of readdirSync(directory)) {
-			const path = join(directory, name);
-
-			if (lstatSync(path).isFile()) assert.equal(lstatSync(path).mode & 0o777, 0o600);
-
-			if (directory.endsWith("manifests")) {
-				const { saved } = JSON.parse(readFileSync(path, "utf8"));
-				assert.equal(
-					saved.some((entry) => entry.name === "hs"),
-					false,
-				);
-			}
-		}
-	}
+	for (const name of readdirSync(blobRoot)) assert.equal(lstatSync(join(blobRoot, name)).mode & 0o777, 0o600);
+	assert.ok("value" in rebound.details.record.entries);
+	assert.equal("hs" in rebound.details.record.entries, false);
 
 	// Deletion produces a checkpoint whose restored namespace remains empty.
 	extension = createExtensionHarness({ root, sessionManager: manager, startup });
@@ -481,104 +495,148 @@ print('saved')`);
 	await dedup.cell("payload = b'x' * (10 * 1024 * 1024)");
 	await dedup.cell("pass");
 	await dedup.shutdown();
-	assert.equal(readdirSync(join(store(process.env.XDG_CACHE_HOME), "blobs")).length, 1);
+	assert.equal(readdirSync(blobs(process.env.XDG_CACHE_HOME)).length, 1);
 
-	// A small GC cap evicts the oldest manifest and only its unshared blob.
-	const gcBase = join(root, "gc-cache");
-	mkdirSync(gcBase, { mode: 0o700 });
-	const kernel = createKernel();
+	// The core procedure: blobs are on disk before the commit, and the result waits for the commit.
+	const coreRoot = join(root, "core");
+	mkdirSync(coreRoot);
+	process.env.XDG_CACHE_HOME = join(coreRoot, "cache");
+	const coreBlobs = () => blobs(process.env.XDG_CACHE_HOME);
+	const checked = [];
 
-	try {
-		await kernel.start(root, undefined, () => {});
-		await kernel.evaluate(`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(gcBase)})`);
-		await runKernel(kernel, "shared = b's' * (1024 * 1024)\nonly_old = b'o' * (1024 * 1024)", root);
-		const oldId = randomUUID();
-		await kernel.evaluate(`__import__('pi_ipython_state').save(${JSON.stringify(oldId)})`);
-		const gcRoot = join(gcBase, "pi-ipython", "checkpoints");
-		const oldManifest = JSON.parse(readFileSync(join(gcRoot, "manifests", `${oldId}.json`), "utf8"));
-		const oldBlob = oldManifest.saved.find((entry) => entry.name === "only_old").blob;
-		await new Promise((resolve) => setTimeout(resolve, 30));
-		await runKernel(kernel, "del only_old\nonly_new = b'n' * (1024 * 1024)", root);
-		const newId = randomUUID();
-		await kernel.evaluate(`__import__('pi_ipython_state').save(${JSON.stringify(newId)}, 2621440)`);
-		const newManifest = JSON.parse(readFileSync(join(gcRoot, "manifests", `${newId}.json`), "utf8"));
-		const sharedBlob = newManifest.saved.find((entry) => entry.name === "shared").blob;
-		assert.equal(existsSync(join(gcRoot, "manifests", `${oldId}.json`)), false);
-		assert.equal(existsSync(join(gcRoot, "blobs", oldBlob)), false);
-		assert.equal(existsSync(join(gcRoot, "blobs", sharedBlob)), true);
-		assert.equal(readdirSync(join(gcRoot, "blobs")).length, 2);
-		await runKernel(kernel, "del shared, only_new", root);
+	const coreHost = createHost((record) => {
+		for (const digest of valueBlobs(record)) assert.ok(existsSync(join(coreBlobs(), digest)), digest);
+		checked.push(...valueBlobs(record));
+	});
 
-		// The kernel already holds newId, so name a missing newer checkpoint to force a restore.
-		const summary = await kernel.evaluate(
-			`__import__('pi_ipython_state').restore(${JSON.stringify([randomUUID(), newId])})`,
+	let core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+
+	const runCore = (code, signal) =>
+		core.state.run(
+			coreHost,
+			randomUUID(),
+			code,
+			coreRoot,
+			signal,
+			() => {},
+			() => {},
 		);
 
-		assert.equal(summary.id, newId);
-		assert.equal(summary.fellBack, true);
-		assert.equal(
-			(await runKernel(kernel, "print(len(shared), len(only_new))", root)).result.output.trim(),
-			"1048576 1048576",
-		);
-	} finally {
-		await kernel.shutdown();
-	}
-
-	// saveNow resolves only after the checkpoint is on disk.
-	const awaitedRoot = join(root, "awaited");
-	mkdirSync(awaitedRoot);
-	process.env.XDG_CACHE_HOME = join(awaitedRoot, "cache");
-	const awaited = createRuntime({ events: { emit: () => {} } }, awaitedRoot);
-
 	try {
-		await awaited.checkpoints.sync([], awaitedRoot, undefined, () => {});
-		const awaitedReady = join(awaitedRoot, "save-ready");
-		const awaitedRelease = join(awaitedRoot, "save-release");
-		await runKernel(awaited.kernel, delayedSerialization(awaitedReady, awaitedRelease), awaitedRoot);
-		let savedId;
+		const coreReady = join(coreRoot, "save-ready");
+		const coreRelease = join(coreRoot, "save-release");
+		let committed = false;
 
-		const saving = awaited.checkpoints.saveNow(null).then((id) => {
-			savedId = id;
+		const running = runCore(`${delayedSerialization(coreReady, coreRelease)}\nkept_value = 'kept'`).then(() => {
+			committed = true;
 		});
 
 		try {
-			await waitFor(() => existsSync(awaitedReady));
+			await waitFor(() => existsSync(coreReady));
 			await new Promise((resolve) => setTimeout(resolve, 100));
-			assert.equal(savedId, undefined, "saveNow must not resolve before the save ends");
+			assert.equal(committed, false, "a cell must not resolve before its save ends");
 		} finally {
-			writeFileSync(awaitedRelease, "release");
+			writeFileSync(coreRelease, "release");
 		}
 
-		await saving;
-		assert.match(savedId, /^[0-9a-f-]{36}$/);
-		assert.equal(existsSync(join(store(process.env.XDG_CACHE_HOME), "manifests", `${savedId}.json`)), true);
+		await running;
+		assert.equal(coreHost.records.length, 1);
+		assert.deepEqual(checked, valueBlobs(coreHost.records[0]), "the commit saw every blob of its record on disk");
+		assert.ok(checked.includes(coreHost.records[0].entries.kept_value.blob));
+		assert.match(coreHost.records[0].id, /^[0-9a-f-]{36}$/);
 
-		// A cancelled save keeps the live namespace: the next sync on the same committed checkpoint restores nothing.
-		const cancelReady = join(awaitedRoot, "cancel-ready");
+		// A cancelled save keeps the live namespace: the next sync on the same committed record restores nothing.
+		const cancelReady = join(coreRoot, "cancel-ready");
+		const controller = new AbortController();
 
-		await runKernel(
-			awaited.kernel,
-			`${delayedSerialization(cancelReady, join(awaitedRoot, "never-released"))}\nlive_after_cancel = 5`,
-			awaitedRoot,
+		const cancelled = runCore(
+			`${delayedSerialization(cancelReady, join(coreRoot, "never-released"))}\nlive_after_cancel = 5`,
+			controller.signal,
 		);
 
-		const controller = new AbortController();
-		const cancelled = awaited.checkpoints.saveNow(savedId, controller.signal);
 		await waitFor(() => existsSync(cancelReady));
 		controller.abort();
-		await assert.rejects(cancelled, /cancelled/);
-		const notices = await awaited.checkpoints.sync([savedId], awaitedRoot, undefined, () => {});
-		assert.deepEqual(notices, [], "a cancelled save must not make the next sync restore");
+		assert.equal((await cancelled).execution.result.status, "ok", "a cancelled save still returns the cell");
+		assert.equal(coreHost.records.length, 1, "a cancelled save commits nothing");
+		assert.deepEqual(await core.state.sync(coreHost, coreRoot, undefined, () => {}), []);
 
 		assert.equal(
-			(await runKernel(awaited.kernel, "del delayed\nprint(live_after_cancel)", awaitedRoot)).result.output.trim(),
+			(await runKernel(core.kernel, "del delayed\nprint(live_after_cancel)", coreRoot)).result.output.trim(),
 			"5",
 		);
+
+		// A failed commit keeps the live namespace too, and the next cell reports it with no restore.
+		const commit = coreHost.commit;
+
+		coreHost.commit = async () => {
+			throw new Error("store is read-only");
+		};
+
+		await runCore("after_failed_commit = 6");
+		coreHost.commit = commit;
+		const afterFailure = await runCore("print(after_failed_commit, kept_value)");
+		assert.equal(afterFailure.execution.result.output.trim(), "6 kept");
+		assert.equal(afterFailure.notices.length, 1);
+		assert.match(afterFailure.notices[0], /not saved: store is read-only/);
 	} finally {
-		await awaited.close();
+		await core.close();
 	}
 
-	// A checkpoint ID from imported session JSON is data, never a path.
+	// A missing blob gives one line for its name, and the other names restore.
+	core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+
+	try {
+		await runCore("first_name = 'first'\nsecond_name = 'second'");
+		const record = coreHost.records.at(-1);
+		rmSync(join(coreBlobs(), record.entries.second_name.blob));
+		await core.close();
+		core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+		const restored = await runCore("print(first_name, 'second_name' in globals())");
+		assert.equal(restored.execution.result.output.trim(), "first False");
+		assert.match(restored.notices[0], /first_name/);
+		assert.match(restored.notices[0], /Not restored: [^]*second_name \(expired from the cache, run its cell again\)/);
+	} finally {
+		await core.close();
+	}
+
+	// A cancel during a load that ignores the interrupt kills the kernel, but it is not a kill by the value.
+	core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+	const stuckReady = join(coreRoot, "stuck-ready");
+	const stuckRelease = join(coreRoot, "stuck-release");
+
+	try {
+		await runCore(`
+class Stuck:
+    def __setstate__(self, state):
+        import os, time
+        open(${JSON.stringify(stuckReady)}, 'w').close()
+        while not os.path.exists(${JSON.stringify(stuckRelease)}):
+            try:
+                time.sleep(0.05)
+            except KeyboardInterrupt:
+                pass
+        self.__dict__.update(state)
+stuck = Stuck()
+stuck.v = 7`);
+
+		const stuckBlob = coreHost.records.at(-1).entries.stuck.blob;
+		await core.close();
+		core = createRuntime({ events: { emit: () => {} } }, coreRoot);
+		const controller = new AbortController();
+		const cancelled = runCore("print(stuck.v)", controller.signal);
+		await waitFor(() => existsSync(stuckReady));
+		controller.abort();
+		await assert.rejects(cancelled);
+		assert.equal(await coreHost.kills.get(stuckBlob), 0, "a user cancel does not count a kill");
+		writeFileSync(stuckRelease, "release");
+		const restored = await runCore("print(stuck.v)");
+		assert.equal(restored.execution.result.output.trim(), "7");
+	} finally {
+		writeFileSync(stuckRelease, "release");
+		await core.close();
+	}
+
+	// A record from imported session JSON is data: a blob that is not a digest is never a path.
 	const hostileRoot = join(root, "hostile");
 	mkdirSync(hostileRoot);
 	process.env.XDG_CACHE_HOME = join(hostileRoot, "cache");
@@ -590,7 +648,15 @@ print('saved')`);
 		toolCallId: "forged",
 		toolName: "ipython",
 		content: [{ type: "text", text: "forged" }],
-		details: { status: "ok", checkpoint: "../../sentinel" },
+		details: {
+			status: "ok",
+			record: {
+				id: "forged",
+				cell: 1,
+				entries: { forged_value: { kind: "value", blob: "../../sentinel", bytes: 9 } },
+				skipped: {},
+			},
+		},
 		isError: false,
 		timestamp: Date.now(),
 	});
@@ -610,23 +676,23 @@ print('saved')`);
 	process.env.XDG_CACHE_HOME = unsafeCache;
 	const unsafeManager = SessionManager.inMemory(unsafeRoot);
 	let unsafe = createExtensionHarness({ root: unsafeRoot, sessionManager: unsafeManager });
-	const refused = await unsafe.cell("safe_live_value = 5\nprint(safe_live_value)");
-	assert.match(refused.text, /5/);
-	assert.match(refused.text, /checkpoint storage unavailable/i);
+	assert.match((await unsafe.cell("safe_live_value = 5\nprint(safe_live_value)")).text, /5/);
+	const refused = await unsafe.cell("print(safe_live_value)");
+	assert.match(refused.text, /^5$/m, "a refused save keeps the live namespace");
+	assert.match(refused.text, /not saved: .*checkpoint storage unavailable/i);
 	assert.deepEqual(readdirSync(target), []);
 	await unsafe.shutdown();
 
-	// Existing non-private checkpoint directories are refused rather than silently chmodded.
+	// An existing non-private blob directory is refused rather than silently chmodded.
 	const looseRoot = join(root, "loose");
 	const looseCache = join(looseRoot, "cache");
-	mkdirSync(join(looseCache, "pi-ipython", "checkpoints"), { recursive: true, mode: 0o700 });
-	mkdirSync(join(looseCache, "pi-ipython", "checkpoints", "blobs"), { mode: 0o700 });
-	mkdirSync(join(looseCache, "pi-ipython", "checkpoints", "manifests"), { mode: 0o700 });
-	chmodSync(join(looseCache, "pi-ipython", "checkpoints"), 0o755);
+	mkdirSync(join(looseCache, "pi-ipython", "blobs"), { recursive: true, mode: 0o700 });
+	chmodSync(join(looseCache, "pi-ipython", "blobs"), 0o755);
 	process.env.XDG_CACHE_HOME = looseCache;
 	const looseManager = SessionManager.inMemory(looseRoot);
 	const loose = createExtensionHarness({ root: looseRoot, sessionManager: looseManager });
-	assert.match((await loose.cell("print(8)")).text, /checkpoint storage unavailable/i);
+	await loose.cell("loose_value = 8");
+	assert.match((await loose.cell("print(loose_value)")).text, /not saved: .*checkpoint storage unavailable/i);
 	await loose.shutdown();
 
 	// Symlinked cache bases are resolved once; extension-owned descendants remain private.
@@ -639,7 +705,7 @@ print('saved')`);
 	let linked = createExtensionHarness({ root: linkedRoot, sessionManager: linkedManager });
 	await linked.cell("linked_value = 6");
 	await linked.shutdown();
-	assert.equal(existsSync(join(realCache, "pi-ipython", "checkpoints")), true);
+	assert.equal(existsSync(join(realCache, "pi-ipython", "blobs")), true);
 
 	// Environment and project opt-outs have no checkpoint object, details, writes, or restores.
 	const offRoot = join(root, "off");
@@ -649,7 +715,7 @@ print('saved')`);
 	const offManager = SessionManager.inMemory(offRoot);
 	let off = createExtensionHarness({ root: offRoot, sessionManager: offManager });
 	const offCell = await off.cell("off_value = 12");
-	assert.equal(offCell.details.checkpoint, undefined);
+	assert.equal(offCell.details.record, undefined);
 	await off.shutdown("reload");
 	off = createExtensionHarness({ root: offRoot, sessionManager: offManager });
 	assert.equal((await off.cell("print('off_value' in globals())")).text.trim(), "False");
@@ -664,7 +730,7 @@ print('saved')`);
 	process.env.XDG_CACHE_HOME = join(configRoot, "cache");
 	const configManager = SessionManager.inMemory(configRoot);
 	const configOff = createExtensionHarness({ root: configRoot, sessionManager: configManager });
-	assert.equal((await configOff.cell("value = 1")).details.checkpoint, undefined);
+	assert.equal((await configOff.cell("value = 1")).details.record, undefined);
 	await configOff.shutdown();
 
 	// A malformed project configuration names the file instead of throwing a bare SyntaxError.
@@ -687,5 +753,5 @@ print('saved')`);
 }
 
 console.log(
-	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, GC, awaited save, cancelled save, security, UUID validation, permissions and opt-out passed",
+	"persistence: signal shutdown, owner-death cleanup, shutdown flush, round trips, dedup, blobs before commit, cancelled save, failed commit, missing blob, forged records, security, permissions and opt-out passed",
 );

@@ -26,17 +26,20 @@ const models = createModels();
 models.setProvider(faux.provider);
 
 const store = join(root, "session.sqlite");
-const manifests = join(root, "cache", "pi-ipython", "checkpoints", "manifests");
+const blobs = join(root, "cache", "pi-ipython", "blobs");
 
-/** The adapter's document, read by its kind, to check which checkpoints a conversation holds. */
+/** The adapter's document, read by its kind, to check which record a conversation holds. */
 const IpythonStateDoc = durable.defineDoc({
 	kind: "pi-ipython.state",
 	version: 1,
 	scope: "conversation",
 	history: "rewindable",
 	fork: "asOf",
-	initial: () => ({ checkpoints: [] }),
+	initial: () => ({ record: null }),
 });
+
+/** The blob digests that `record` names. */
+const valueBlobs = (record) => Object.values(record.entries).flatMap((entry) => (entry.blob ? [entry.blob] : []));
 
 let turns = 0;
 
@@ -150,9 +153,9 @@ async function openHost(options) {
 
 	return {
 		conversation,
-		/** The checkpoint IDs in the document of `conversationId`, oldest first. */
-		async checkpoints(conversationId = conversation.id) {
-			return (await harness.snapshot(IpythonStateDoc, conversationId, context))?.checkpoints ?? [];
+		/** The committed record in the document of `conversationId`, or null. */
+		async record(conversationId = conversation.id) {
+			return (await harness.snapshot(IpythonStateDoc, conversationId, context))?.record ?? null;
 		},
 		async close() {
 			try {
@@ -469,26 +472,26 @@ w += 1`,
 		globalThis.setTimeout = realSetTimeout;
 	}
 
-	// A failed save keeps the live namespace, and the document gets only the checkpoints that are on disk.
+	// A failed save keeps the live namespace, and the document gets only records whose blobs are on disk.
 	host = await openHost();
 
 	try {
 		await cell(host.conversation, "a = 1");
-		const before = await host.checkpoints();
-		chmodSync(manifests, 0o500);
+		const before = await host.record();
+		chmodSync(blobs, 0o500);
 		let unsaved;
 
 		try {
-			unsaved = await cell(host.conversation, "b = 2");
+			unsaved = await cell(host.conversation, "b = 'unsaved b'");
 		} finally {
-			chmodSync(manifests, 0o700);
+			chmodSync(blobs, 0o700);
 		}
 
 		assert.equal(unsaved.isError, false, unsaved.text);
-		assert.deepEqual(await host.checkpoints(), before, "a failed save adds no checkpoint to the document");
+		assert.deepEqual(await host.record(), before, "a failed save commits no record");
 		const live = await cell(host.conversation, "print(a, b)");
 		assert.equal(live.isError, false, live.text);
-		assert.match(live.text, /^1 2$/m, "a failed save leaves the live namespace alone");
+		assert.match(live.text, /^1 unsaved b$/m, "a failed save leaves the live namespace alone");
 		assert.doesNotMatch(live.text, /ipython_state_restored/);
 		assert.match(live.text, /checkpoint for the previous cell was not saved/, "the next cell reports the failed save");
 	} finally {
@@ -499,23 +502,26 @@ w += 1`,
 	host = await openHost();
 
 	try {
-		await cell(host.conversation, "c = 1");
-		chmodSync(manifests, 0o500);
+		await cell(host.conversation, "c = 'c'");
+		chmodSync(blobs, 0o500);
 
 		try {
-			await cell(host.conversation, "d = 2");
+			await cell(host.conversation, "d = 'd'");
 		} finally {
-			chmodSync(manifests, 0o700);
+			chmodSync(blobs, 0o700);
 		}
 
-		const saved = await cell(host.conversation, "e = 3");
-		const newest = (await host.checkpoints()).at(-1);
-		assert.ok(existsSync(join(manifests, `${newest}.json`)), "the document's newest checkpoint is on disk");
+		const saved = await cell(host.conversation, "e = 'e'");
+		const newest = await host.record();
+
+		for (const name of ["c", "d", "e"]) assert.ok(name in newest.entries, `the record after the failure has ${name}`);
+
+		for (const digest of valueBlobs(newest))
+			assert.ok(existsSync(join(blobs, digest)), "each blob of the record is on disk");
 		const fork = await host.conversation.fork(saved.entryId, { ownership: { kind: "ownerless" } }, context);
 		const forked = await cell(fork, "print(c, d, e)");
 		assert.match(forked.text, /<ipython_state_restored>/);
-		assert.doesNotMatch(forked.text, /newest checkpoint on this branch was unavailable/);
-		assert.match(forked.text, /^1 2 3$/m, "the fork restores the checkpoint saved after the failure");
+		assert.match(forked.text, /^c d e$/m, "the fork restores the record saved after the failure");
 	} finally {
 		await host.close();
 	}
@@ -525,7 +531,7 @@ w += 1`,
 	try {
 		const reopened = await cell(host.conversation, "print(c, d, e)");
 		assert.match(reopened.text, /<ipython_state_restored>/);
-		assert.match(reopened.text, /^1 2 3$/m, "a new kernel restores the checkpoint saved after the failure");
+		assert.match(reopened.text, /^c d e$/m, "a new kernel restores the record saved after the failure");
 	} finally {
 		await host.close();
 	}
@@ -558,8 +564,52 @@ g = 2`;
 		await host.close();
 	}
 
+	// A value whose load kills the kernel each time is skipped after two kills. The kills document keeps the count, so a
+	// reopened store and a fork skip it with no kill, and its blob stays.
+	host = await openHost();
+	let stubborn;
+	let stubbornBlob;
+
+	try {
+		stubborn = await cell(
+			host.conversation,
+			"class Stubborn:\n    def __setstate__(self, state): __import__('os')._exit(1)\nstubborn = Stubborn()\nstubborn.v = 1\nkept = 5",
+		);
+		stubbornBlob = join(blobs, (await host.record()).entries.stubborn.blob);
+	} finally {
+		await host.close();
+	}
+
+	host = await openHost();
+
+	try {
+		const id = String(host.conversation.id);
+		const from = seen.length;
+		const recovered = await cell(host.conversation, "print(kept, 'stubborn' in globals())");
+		assert.match(recovered.text, /^5 False$/m);
+		assert.match(recovered.text, /stubborn \(loading it killed the kernel 2 times/);
+		assert.equal(kernelStarts(from, id), 3, "a first kill leaves a second chance, and the second kill skips");
+		assert.ok(existsSync(stubbornBlob), "a value that kills the kernel keeps its blob");
+	} finally {
+		await host.close();
+	}
+
+	host = await openHost();
+
+	try {
+		const fork = await host.conversation.fork(stubborn.entryId, { ownership: { kind: "ownerless" } }, context);
+		const from = seen.length;
+		const forked = await cell(fork, "print(kept, 'stubborn' in globals())");
+		assert.match(forked.text, /^5 False$/m);
+		assert.match(forked.text, /stubborn \(loading it killed the kernel 2 times/);
+		assert.doesNotMatch(forked.text, /ipython_kernel_reset/);
+		assert.equal(kernelStarts(from, String(fork.id)), 1, "the fork skips the value with no kill");
+	} finally {
+		await host.close();
+	}
+
 	console.log(
-		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save and cancelled save passed",
+		"durable: cells, exceptions, kernel crash, host bus events, reopened store, forks, forks of forks, idle stop, idle timeout reset, long and nested cells kept, idle timers cleared on close, long output, nested calls, failed save, cancelled save and kill counts passed",
 	);
 } finally {
 	restoreEnvironment();

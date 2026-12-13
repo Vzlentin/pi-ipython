@@ -1,8 +1,8 @@
 /**
  * The `ipython` tool for hosts that run agents on pi-durable, such as the workflows engine.
  *
- * Each conversation gets its own kernel, which stops after it has been idle for some time. The checkpoint IDs of a
- * conversation are a rewindable document, so a fork, a store reopened after a crash, or the next kernel after an idle stop,
+ * Each conversation gets its own kernel, which stops after it has been idle for some time. The state record of a
+ * conversation is a rewindable document, so a fork, a store reopened after a crash, or the next kernel after an idle stop,
  * restores the namespace of its own history.
  *
  * The host passes its pi-durable and pi-ai modules, so this package loads no second copy of either. It also passes the
@@ -14,7 +14,7 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import { CELL_PARAMETERS, CELL_RESULT_SCHEMA, cellResult, DESCRIPTION } from "../core/cell.ts";
 import { describeError, KERNEL_STARTING_EVENT, type KernelStartingEvent } from "../core/kernel-runtime.ts";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES } from "../core/output.ts";
-import { createRuntime, type Runtime } from "../core/persistence.ts";
+import { createRuntime, isStateRecord, type Runtime, type StateHost, type StateRecord } from "../core/persistence.ts";
 
 type Context = Parameters<Durable.ToolExecutionApi["agent"]>[0];
 
@@ -47,14 +47,25 @@ interface Live {
 }
 
 export default function ipython({ durable, events }: DurableHost, { idleTimeoutMs = 300_000 }: DurableOptions = {}) {
-	// The checkpoint IDs of the conversation, oldest first. A fork copies them as of its fork entry.
-	const IpythonStateDoc = durable.defineDoc<{ checkpoints: string[] }>({
+	// The committed state record of the conversation. A fork reads it as of its fork entry.
+	const IpythonStateDoc = durable.defineDoc<{ record: StateRecord | null }>({
 		kind: "pi-ipython.state",
 		version: 1,
 		scope: "conversation",
 		history: "rewindable",
 		fork: "asOf",
-		initial: () => ({ checkpoints: [] }),
+		initial: () => ({ record: null }),
+		checkpointWhen: () => true,
+	});
+
+	// The kernel deaths of the conversation for each value that a restore loaded. A fork keeps the counts of its parent.
+	const IpythonKillsDoc = durable.defineDoc<{ counts: { [key: string]: number } }>({
+		kind: "pi-ipython.kills",
+		version: 1,
+		scope: "conversation",
+		history: "latest",
+		fork: "current",
+		initial: () => ({ counts: {} }),
 		checkpointWhen: () => true,
 	});
 
@@ -108,14 +119,36 @@ export default function ipython({ durable, events }: DurableHost, { idleTimeoutM
 
 				live.cells += 1;
 				clearTimeout(live.idle);
-				const { kernel, checkpoints } = live.runtime;
+				const { kernel, state } = live.runtime;
 
-				const state = await api.snapshot(IpythonStateDoc, conversationId, context);
-				const candidates = [...(state?.checkpoints ?? [])].reverse();
-				const notices = await checkpoints.sync(candidates, cwd, signal, () => {});
+				const host: StateHost = {
+					async read() {
+						const record = (await api.snapshot(IpythonStateDoc, conversationId, context))?.record;
+
+						return isStateRecord(record) ? record : undefined;
+					},
+					async commit(record) {
+						await api.commit(async (tx) => {
+							(await tx.doc(IpythonStateDoc, conversationId)).record = record;
+						}, context);
+					},
+					kills: {
+						async get(key) {
+							return (await api.snapshot(IpythonKillsDoc, conversationId, context))?.counts[key] ?? 0;
+						},
+						async count(key) {
+							await api.commit(async (tx) => {
+								const { counts } = await tx.doc(IpythonKillsDoc, conversationId);
+								counts[key] = (counts[key] ?? 0) + 1;
+							}, context);
+						},
+					},
+				};
+
 				let streamed = "";
 
-				const execution = await kernel.execute(
+				const { execution, notices } = await state.run(
+					host,
 					api.callId,
 					args.code,
 					cwd,
@@ -127,15 +160,6 @@ export default function ipython({ durable, events }: DurableHost, { idleTimeoutM
 						streamed = output;
 					},
 				);
-
-				// Only a checkpoint that is on disk goes into the document.
-				const checkpoint = await checkpoints.saveNow(candidates[0] ?? null, signal);
-
-				if (checkpoint !== undefined) {
-					await api.commit(async (tx) => {
-						(await tx.doc(IpythonStateDoc, conversationId)).checkpoints.push(checkpoint);
-					}, context);
-				}
 
 				// Resets, restores and the truncation line are remarks for the model, which the harness renders after the output.
 				const { data, header, figures } = cellResult(execution, notices, (text) => kernel.saveOutput(text));

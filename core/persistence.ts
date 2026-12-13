@@ -1,56 +1,83 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { errorText, type JsonValue, type KernelHost, KernelRuntime } from "./kernel-runtime.ts";
+import { errorText, type JsonValue, type KernelHost, KernelLostError, KernelRuntime } from "./kernel-runtime.ts";
 import { cacheBase } from "./python.ts";
 
-const RESTORE_TIMEOUT_MS = 10_000;
+/** Limit for each `load` call, so a hung value loses only its own name. */
+const LOAD_TIMEOUT_MS = 10_000;
 const SAVE_TIMEOUT_MS = 60_000;
 const CLOSE_TIMEOUT_MS = 10_000;
 
-// A value whose unpickling kills the kernel is deleted by the next attempt, so each
-// attempt after the first gets past one more such value.
-const RESTORE_ATTEMPTS = 3;
+/** The count of kernel deaths after which a restore skips a value. One death leaves a second chance. */
+const KILL_LIMIT = 2;
 
-/** Returned by `pi_ipython_state.restore`; `null` means the namespace already matches the branch. */
-type RestoreSummary =
-	| { status: "unavailable"; error: string }
-	| { status: "empty"; fellBack: boolean }
-	| {
-			status: "restored";
-			id: string;
-			cell: number;
-			restored: string[];
-			skipped: Record<string, string>;
-			fellBack: boolean;
-	  };
+const BLOB = /^[0-9a-f]{64}$/;
 
-function isRestoreSummary(value: JsonValue | undefined): value is RestoreSummary {
-	if (!(value instanceof Object) || Array.isArray(value)) return false;
+/** What `load` returns when a value killed the kernel: the kill is counted, and the restore runs again. */
+const KILLED = Symbol("killed");
 
-	if (value.status === "unavailable") return typeof value.error === "string";
+export type StateEntry = { kind: "module"; module: string } | { kind: "value"; blob: string; bytes: number };
 
-	if (value.status === "empty") return typeof value.fellBack === "boolean";
+/** The namespace after a cell: the blobs and modules of its names, and the reasons of the names not saved. */
+export type StateSnapshot = {
+	cell: number;
+	entries: { [name: string]: StateEntry };
+	skipped: { [name: string]: string };
+};
 
-	if (value.status !== "restored") return false;
-	const { restored, skipped } = value;
+/** A committed snapshot. `id` is random for each snapshot, and it is the token that the kernel holds. */
+export type StateRecord = StateSnapshot & { id: string };
 
-	if (
-		typeof value.id !== "string" ||
-		typeof value.cell !== "number" ||
-		typeof value.fellBack !== "boolean" ||
-		!Array.isArray(restored) ||
-		!(skipped instanceof Object) ||
-		Array.isArray(skipped)
-	) {
-		return false;
-	}
+/**
+ * Where a host keeps the records of a conversation branch and the kernel deaths of each value. `read` gives the
+ * committed record of the current branch. `kills` counts by key: a blob digest, or `module:<name>`.
+ */
+export interface StateHost {
+	read(): Promise<StateRecord | undefined>;
+	commit(record: StateRecord): Promise<void>;
+	readonly kills: {
+		get(key: string): Promise<number>;
+		count(key: string): Promise<void>;
+	};
+}
 
-	for (const name of restored) if (typeof name !== "string") return false;
+/** Data that came from JSON: from the kernel, or from the store of a host. Its fields are checked one by one. */
+function isJsonObject(value: unknown): value is { [key: string]: JsonValue | undefined } {
+	return value instanceof Object && !Array.isArray(value);
+}
 
-	for (const reason of Object.values(skipped)) if (typeof reason !== "string") return false;
+function isString(value: JsonValue | undefined): value is string {
+	return typeof value === "string";
+}
 
-	return true;
+function isStringMap(value: unknown): value is { [name: string]: string } {
+	return isJsonObject(value) && Object.values(value).every(isString);
+}
+
+function isStateEntry(value: unknown): value is StateEntry {
+	if (!isJsonObject(value)) return false;
+
+	if (value.kind === "module") return typeof value.module === "string";
+
+	return (
+		value.kind === "value" && typeof value.blob === "string" && BLOB.test(value.blob) && typeof value.bytes === "number"
+	);
+}
+
+function isStateSnapshot(value: unknown): value is StateSnapshot {
+	return (
+		isJsonObject(value) &&
+		typeof value.cell === "number" &&
+		isStringMap(value.skipped) &&
+		isJsonObject(value.entries) &&
+		Object.values(value.entries).every(isStateEntry)
+	);
+}
+
+/** Parses a record that a host stored. Session data can be forged, so a host checks each record that it reads. */
+export function isStateRecord(value: unknown): value is StateRecord {
+	return isJsonObject(value) && typeof value.id === "string" && isStateSnapshot(value);
 }
 
 function persistenceEnabled(cwd: string): boolean {
@@ -92,7 +119,7 @@ function persistenceEnabled(cwd: string): boolean {
 }
 
 /** Creates and resolves the cache base once; the kernel refuses symlinks below it. */
-function checkpointBase(): string {
+function stateBase(): string {
 	const base = cacheBase();
 	mkdirSync(base, { recursive: true });
 
@@ -101,29 +128,29 @@ function checkpointBase(): string {
 
 export interface Runtime {
 	kernel: KernelRuntime;
-	checkpoints: Checkpoints;
-	/** Waits for pending checkpoints, then stops the kernel. */
+	state: KernelState;
+	/** Waits for a pending save, then stops the kernel. */
 	close(): Promise<void>;
 }
 
-/** Creates the kernel and its checkpoints, enabled unless `cwd` opts out. */
+/** Creates the kernel and its state procedure, enabled unless `cwd` opts out. */
 export function createRuntime(host: KernelHost, cwd: string): Runtime {
 	const enabled = persistenceEnabled(cwd);
 
-	// Runs after all other startup code, so names supplied by extensions are never checkpointed.
+	// Runs after all other startup code, so names supplied by extensions are never saved.
 	const startupCode = enabled
-		? [`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(checkpointBase())})`]
+		? [`__import__('pi_ipython_state').initialize(get_ipython(), ${JSON.stringify(stateBase())})`]
 		: [];
 
 	const kernel = new KernelRuntime(host, startupCode);
-	const checkpoints = new Checkpoints(kernel, enabled);
+	const state = new KernelState(kernel, enabled);
 
 	return {
 		kernel,
-		checkpoints,
+		state,
 		async close() {
 			try {
-				await checkpoints.close();
+				await state.close();
 			} finally {
 				await kernel.shutdown();
 			}
@@ -131,68 +158,95 @@ export function createRuntime(host: KernelHost, cwd: string): Runtime {
 	};
 }
 
-function restoreNotice(summary: RestoreSummary): string {
-	if (summary.status === "unavailable") return `IPython checkpoint storage unavailable: ${summary.error}`;
-
-	if (summary.status === "empty") {
+function restoreNotice(record: StateRecord | undefined, restored: string[], skipped: { [name: string]: string }) {
+	if (record === undefined) {
 		return [
 			"<ipython_state_restored>",
-			summary.fellBack
-				? "No checkpoint on this branch is available; namespace reset to startup state."
-				: "No IPython cell on this branch yet; namespace reset to startup state.",
+			"No IPython cell on this branch yet; namespace reset to startup state.",
 			"</ipython_state_restored>",
 		].join("\n");
 	}
 
-	const restored = summary.restored.join(", ") || "none";
+	const names = restored.join(", ") || "none";
 
-	const skipped =
-		Object.entries(summary.skipped)
+	const reasons =
+		Object.entries(skipped)
 			.map(([name, reason]) => `${name} (${reason})`)
 			.join("; ") || "none";
 
 	return [
 		"<ipython_state_restored>",
-		`Kernel state now matches this branch as of In [${summary.cell}]: ${restored}. Not restored: ${skipped}. Variables created on the branch you left are gone.`,
-		summary.fellBack ? "The newest checkpoint on this branch was unavailable; used an older one." : undefined,
+		`Kernel state now matches this branch as of In [${record.cell}]: ${names}. Not restored: ${reasons}. Variables created on the branch you left are gone.`,
 		"</ipython_state_restored>",
-	]
-		.filter(Boolean)
-		.join("\n");
+	].join("\n");
+}
+
+/** The kill-count key of an entry. */
+function killKey(entry: StateEntry): string {
+	return entry.kind === "module" ? `module:${entry.module}` : entry.blob;
+}
+
+export interface CellRun {
+	execution: Awaited<ReturnType<KernelRuntime["execute"]>>;
+	/** Restores and a failed save of the previous cell, for the result of this cell. */
+	notices: string[];
 }
 
 /**
- * Saves the namespace after each cell and restores the current branch's nearest checkpoint
- * before the next. Which checkpoint the namespace holds is tracked inside the kernel.
+ * The cell procedure of both hosts. Before a cell, it makes the namespace match the committed record of the host. After
+ * the cell, it writes the blobs, then commits the next record. The kernel keeps the ID of the record that its namespace
+ * holds.
  */
-export class Checkpoints {
+export class KernelState {
 	private pending: Promise<void> = Promise.resolve();
 	private saveFailure?: string;
 	private readonly kernel: KernelRuntime;
 	private readonly enabled: boolean;
 
-	/** With `enabled` false, sync and save do nothing. */
+	/** With `enabled` false, nothing is restored or saved. */
 	constructor(kernel: KernelRuntime, enabled: boolean) {
 		this.kernel = kernel;
 		this.enabled = enabled;
 	}
 
-	/**
-	 * Starts the kernel and restores the branch's state. `candidates` are the checkpoint IDs on the branch, newest first.
-	 * Returns notices for the next result.
-	 */
-	sync(
-		candidates: string[],
+	/** Starts the kernel and makes its namespace match the record of `host`. Returns notices for the next result. */
+	async sync(
+		host: StateHost,
 		cwd: string,
 		signal: AbortSignal | undefined,
 		onProgress: (message: string) => void,
 	): Promise<string[]> {
-		if (!this.enabled) return Promise.resolve([]);
+		if (!this.enabled) return [];
 
-		return this.enqueue(() => this.restoreBranch(candidates, cwd, signal, onProgress));
+		return (await this.enqueue(() => this.restore(host, cwd, signal, onProgress))).notices;
 	}
 
-	/** Runs `task` after the queued syncs and saves; the kernel refuses overlapping requests as busy. */
+	/**
+	 * Runs one cell: sync, execute, then save and commit. Resolves after the commit. A failed or cancelled save keeps the
+	 * live namespace for the next cell, and a failed save is reported there.
+	 */
+	async run(
+		host: StateHost,
+		requestId: string,
+		code: string,
+		cwd: string,
+		signal: AbortSignal | undefined,
+		onProgress: (message: string) => void,
+		onOutput: (output: string) => void,
+	): Promise<CellRun> {
+		if (!this.enabled) {
+			return { execution: await this.kernel.execute(requestId, code, cwd, signal, onProgress, onOutput), notices: [] };
+		}
+
+		const { record, notices } = await this.enqueue(() => this.restore(host, cwd, signal, onProgress));
+		// The execution stays out of the queue: a nested call during the cell must not wait for the cell.
+		const execution = await this.kernel.execute(requestId, code, cwd, signal, onProgress, onOutput);
+		await this.enqueue(() => this.save(host, record, signal));
+
+		return { execution, notices };
+	}
+
+	/** Runs `task` after the queued restores and saves; the kernel refuses overlapping requests as busy. */
 	private enqueue<T>(task: () => Promise<T>): Promise<T> {
 		const run = this.pending.then(task);
 		this.pending = run.then(
@@ -203,99 +257,99 @@ export class Checkpoints {
 		return run;
 	}
 
-	private async restoreBranch(
-		candidates: string[],
+	private async restore(
+		host: StateHost,
 		cwd: string,
 		signal: AbortSignal | undefined,
 		onProgress: (message: string) => void,
-	): Promise<string[]> {
+	): Promise<{ record: StateRecord | undefined; notices: string[] }> {
 		await this.kernel.start(cwd, signal, onProgress);
-		let notice: string | undefined;
+		const record = await host.read();
+		let notice: string | typeof KILLED | undefined;
 
-		for (let attempt = 1; ; attempt += 1) {
-			const generation = this.kernel.generation;
-			notice = await this.restore(candidates, signal);
+		// Each pass counts one more kill, and a value killed KILL_LIMIT times is skipped, so the loop ends. Other errors
+		// go to the caller and leave the namespace partial, so the next sync loads again.
+		while ((notice = await this.load(host, record, signal)) === KILLED) {
 			await this.kernel.start(cwd, signal, onProgress);
-
-			if (this.kernel.generation === generation) break;
-
-			if (attempt === RESTORE_ATTEMPTS) {
-				notice = `IPython checkpoint restore killed the kernel ${RESTORE_ATTEMPTS} times; continuing on a fresh kernel. The next call retries without the values that killed it.`;
-				break;
-			}
 		}
 
-		const notices = [this.saveFailure, notice].filter((text): text is string => text !== undefined);
+		const notices = [this.saveFailure, notice].filter((text): text is string => typeof text === "string");
 		this.saveFailure = undefined;
 
-		return notices;
-	}
-
-	private async restore(candidates: string[], signal: AbortSignal | undefined): Promise<string | undefined> {
-		try {
-			const summary = await this.call("restore", [candidates], { timeoutMs: RESTORE_TIMEOUT_MS, signal });
-
-			if (summary === null) return undefined;
-
-			if (!isRestoreSummary(summary)) throw new Error("pi_ipython_state.restore returned an invalid summary");
-
-			return restoreNotice(summary);
-		} catch (error) {
-			// A cancelled restore leaves the namespace marked partial, so the next sync restores again.
-			if (signal?.aborted) throw error;
-			// A restore that failed or timed out is not retried. The kernel may be dead, in which case
-			// its successor starts with nothing loaded and the retry loop restores again.
-			await this.call("accept", [candidates[0] ?? null]).catch(() => {});
-
-			return `IPython checkpoint restore failed; continuing with the current namespace: ${errorText(error)}`;
-		}
-	}
-
-	/** Queues a save of the namespace after a cell and returns its checkpoint ID. */
-	save(): string | undefined {
-		if (!this.enabled) return undefined;
-		const id = randomUUID();
-		void this.enqueue(async () => {
-			await new Promise<void>((resolve) => setImmediate(resolve));
-			await this.persist(id);
-		});
-
-		return id;
+		return { record, notices };
 	}
 
 	/**
-	 * Saves the namespace after a cell and resolves with its checkpoint ID once the checkpoint is on disk. A failed save
-	 * resolves with `undefined` and is reported on the next sync; a cancelled save rejects. `held` is the newest
-	 * checkpoint that the caller has committed, or `null`. A save that does not resolve with an ID marks the namespace as
-	 * `held` again, so the next sync keeps the live namespace.
+	 * Loads the entries of `record` into a cleared namespace, one call for each, and returns the notice. Returns nothing
+	 * when the namespace already holds `record`, and KILLED after it counts the kill of a value. A cancel leaves the
+	 * namespace marked partial, so the next sync loads again.
 	 */
-	saveNow(held: string | null, signal?: AbortSignal): Promise<string | undefined> {
-		if (!this.enabled) return Promise.resolve(undefined);
+	private async load(
+		host: StateHost,
+		record: StateRecord | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<string | typeof KILLED | undefined> {
+		if ((await this.call("holds", [record?.id ?? null], { signal })) === true) return undefined;
+		await this.call("clear", [], { signal });
+		const restored: string[] = [];
+		const skipped = { ...record?.skipped };
+		const entries = Object.entries(record?.entries ?? {});
 
-		return this.enqueue(async () => {
-			let id: string | undefined;
+		// Modules first, so that values whose classes live in them can load.
+		entries.sort(([, a], [, b]) => Number(a.kind === "value") - Number(b.kind === "value"));
+
+		for (const [name, entry] of entries) {
+			const key = killKey(entry);
+
+			if ((await host.kills.get(key)) >= KILL_LIMIT) {
+				skipped[name] = `loading it killed the kernel ${KILL_LIMIT} times; run its cell again`;
+				continue;
+			}
+
+			let reason: JsonValue | undefined;
 
 			try {
-				id = await this.persist(randomUUID(), signal);
+				reason = await this.call("load", [name, entry], { timeoutMs: LOAD_TIMEOUT_MS, signal });
+			} catch (error) {
+				// A cancel can kill a kernel that ignores the interrupt; that is not a kill by the value.
+				if (signal?.aborted) throw error;
 
-				return id;
-			} finally {
-				// Fails after a lost kernel, which is fine: the next kernel restores `held`.
-				if (id === undefined) await this.call("accept", [held]).catch(() => {});
+				if (error instanceof KernelLostError) {
+					await host.kills.count(key);
+
+					return KILLED;
+				}
+
+				reason = `restore failed: ${errorText(error)}`;
 			}
-		});
+
+			if (reason === null) restored.push(name);
+			else skipped[name] = isString(reason) ? reason : "restore failed: invalid reply";
+		}
+
+		await this.call("accept", [record?.id ?? null], { signal });
+
+		return restoreNotice(record, restored, skipped);
 	}
 
-	private async persist(id: string, signal?: AbortSignal): Promise<string | undefined> {
+	/** Writes the blobs, commits the next record, and marks the namespace with the ID of the committed record. */
+	private async save(host: StateHost, record: StateRecord | undefined, signal: AbortSignal | undefined) {
+		let held = record?.id ?? null;
+
 		try {
-			await this.call("save", [id], { timeoutMs: SAVE_TIMEOUT_MS, signal });
+			const snapshot = await this.call("snapshot", [], { timeoutMs: SAVE_TIMEOUT_MS, signal });
 
-			return id;
+			if (!isStateSnapshot(snapshot)) throw new Error("pi_ipython_state.snapshot returned an invalid snapshot");
+			const next: StateRecord = { id: randomUUID(), ...snapshot };
+			await host.commit(next);
+			held = next.id;
 		} catch (error) {
-			if (signal?.aborted) throw error;
-			this.saveFailure = `IPython checkpoint for the previous cell was not saved: ${errorText(error)}`;
-
-			return undefined;
+			if (!signal?.aborted) {
+				this.saveFailure = `IPython checkpoint for the previous cell was not saved: ${errorText(error)}`;
+			}
+		} finally {
+			// Fails after a lost kernel, which is fine: the next kernel restores the committed record.
+			await this.call("accept", [held]).catch(() => {});
 		}
 	}
 
@@ -310,7 +364,7 @@ export class Checkpoints {
 		clearTimeout(timer);
 	}
 
-	private call(name: string, args: unknown[], options: { timeoutMs?: number; signal?: AbortSignal } = {}) {
+	private call(name: string, args: JsonValue[], options: { timeoutMs?: number; signal?: AbortSignal } = {}) {
 		const payload = JSON.stringify(JSON.stringify(args));
 
 		return this.kernel.evaluate(

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createExtensionHarness, createKernel, preserveEnvironment, runKernel, waitFor } from "./helpers.mjs";
+import { createExtensionHarness, createKernel, preserveEnvironment, runKernel } from "./helpers.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-ipython-limits-")));
 const restoreEnvironment = preserveEnvironment("XDG_CACHE_HOME", "PI_IPYTHON_PERSISTENCE");
@@ -60,35 +59,37 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 		);
 
 		assert.equal(setup.result.status, "ok", setup.result.output);
-		const id = randomUUID();
-		await kernel.evaluate(`__import__('pi_ipython_state').save(${JSON.stringify(id)})`);
-		const checkpointRoot = join(base, "pi-ipython", "checkpoints");
-		const manifest = JSON.parse(readFileSync(join(checkpointRoot, "manifests", `${id}.json`), "utf8"));
-		assert.match(manifest.skipped.estimated, /64 MB.*size estimate/);
-		assert.match(manifest.skipped.wrapped, /64 MB/);
-		assert.match(manifest.skipped.file, /live file resource/);
-		assert.match(manifest.skipped.task, /live Task/);
-		assert.match(manifest.skipped.a5, /checkpoint full/);
-		assert.ok(manifest.bytes <= 256 * 1024 * 1024);
-		assert.ok(manifest.saved.some((entry) => entry.name === "buffer"));
-		const arrays = manifest.saved.filter((entry) => /^a[1-4]$/.test(entry.name));
-		assert.equal(new Set(arrays.map((entry) => entry.blob)).size, 1);
+		const snapshot = await kernel.evaluate("__import__('pi_ipython_state').snapshot()");
+		assert.match(snapshot.skipped.estimated, /64 MB.*size estimate/);
+		assert.match(snapshot.skipped.wrapped, /64 MB/);
+		assert.match(snapshot.skipped.file, /live file resource/);
+		assert.match(snapshot.skipped.task, /live Task/);
+		assert.match(snapshot.skipped.a5, /checkpoint full/);
 
-		const diskBytes = readdirSync(join(checkpointRoot, "blobs")).reduce(
-			(total, name) => total + statSync(join(checkpointRoot, "blobs", name)).size,
-			0,
-		);
+		const values = Object.values(snapshot.entries).filter((entry) => entry.kind === "value");
+		assert.ok(values.reduce((total, entry) => total + entry.bytes, 0) <= 256 * 1024 * 1024);
+		assert.equal(snapshot.entries.buffer.kind, "value");
+		assert.equal(snapshot.entries.math.kind, "module");
+		const arrays = ["a1", "a2", "a3", "a4"].map((name) => snapshot.entries[name].blob);
+		assert.equal(new Set(arrays).size, 1);
+		const blobRoot = join(base, "pi-ipython", "blobs");
+
+		const diskBytes = readdirSync(blobRoot).reduce((total, name) => total + statSync(join(blobRoot, name)).size, 0);
 
 		assert.ok(diskBytes < 70 * 1024 * 1024, `expected deduplicated disk use, saw ${diskBytes}`);
 
 		await runKernel(kernel, "%reset -f", root);
+		await kernel.evaluate("__import__('pi_ipython_state').clear()");
 
-		// The kernel already holds id, so name a missing newer checkpoint to force a restore.
-		const summary = await kernel.evaluate(
-			`__import__('pi_ipython_state').restore(${JSON.stringify([randomUUID(), id])})`,
-		);
+		for (const [name, entry] of Object.entries(snapshot.entries)) {
+			const payload = JSON.stringify(JSON.stringify([name, entry]));
 
-		assert.equal(summary.id, id);
+			const reason = await kernel.evaluate(
+				`__import__('pi_ipython_state').load(*__import__('json').loads(${payload}))`,
+			);
+
+			assert.equal(reason, null, name);
+		}
 
 		const loaded = await runKernel(
 			kernel,
@@ -106,7 +107,7 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 		await kernel.shutdown();
 	}
 
-	// A hung unpickler is interrupted after the restore deadline; the same kernel remains usable.
+	// A hung unpickler is interrupted after its load deadline; the other names restore on the same kernel.
 	const hangRoot = join(root, "hang");
 	mkdirSync(hangRoot);
 	process.env.XDG_CACHE_HOME = join(hangRoot, "cache");
@@ -115,54 +116,100 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 	await extension.cell(
 		"class Hang:\n    def __setstate__(self, state): __import__('time').sleep(60)\nhang = Hang()\nhang.v = 1\nkept = 5",
 	);
-	await extension.cell("print(kept)"); // waits for the checkpoint containing Hang
 	await extension.shutdown("reload");
 	extension = createExtensionHarness({ root: hangRoot, sessionManager: manager });
 
 	try {
-		const hung = await extension.cell("print('kept' in globals())");
-		assert.match(hung.text, /False/);
-		assert.match(hung.text, /checkpoint restore failed/i);
+		const hung = await extension.cell("print('kept' in globals(), 'hang' in globals())");
+		assert.match(hung.text, /^True False$/m);
+		assert.match(hung.text, /hang \(restore failed: .*10s/i);
 		assert.equal(hung.details.kernelReset, false);
 		assert.equal((await extension.cell("print(1 + 1)")).text.trim(), "2");
 	} finally {
 		await extension.shutdown();
 	}
 
-	// An unpickler that ignores interrupts kills the kernel once; the retry deletes and skips it.
+	// A value whose load kills the kernel once gets a second chance, and loads.
+	const flakyRoot = join(root, "flaky");
+	mkdirSync(flakyRoot);
+	process.env.XDG_CACHE_HOME = join(flakyRoot, "cache");
+	const flakyManager = SessionManager.inMemory(flakyRoot);
+	extension = createExtensionHarness({ root: flakyRoot, sessionManager: flakyManager });
+	await extension.cell(
+		[
+			"class Flaky:",
+			"    def __setstate__(self, state):",
+			`        marker = __import__('pathlib').Path(${JSON.stringify(join(flakyRoot, "killed-once"))})`,
+			"        if not marker.exists():",
+			"            marker.touch()",
+			"            __import__('os')._exit(1)",
+			"        self.__dict__.update(state)",
+			"flaky = Flaky()",
+			"flaky.v = 3",
+			"kept = 5",
+		].join("\n"),
+	);
+	await extension.shutdown("reload");
+	extension = createExtensionHarness({ root: flakyRoot, sessionManager: flakyManager });
+
+	try {
+		const second = await extension.cell("print(kept, flaky.v)");
+		assert.equal(second.details.kernelReset, true);
+		assert.match(second.text, /^5 3$/m);
+		assert.doesNotMatch(second.text, /Not restored: flaky/);
+	} finally {
+		await extension.shutdown();
+	}
+
+	// A value whose load kills the kernel each time is skipped after two kills, and its blob stays. A return to its
+	// branch skips it with no kill.
 	const stubbornRoot = join(root, "stubborn");
 	mkdirSync(stubbornRoot);
 	process.env.XDG_CACHE_HOME = join(stubbornRoot, "cache");
 	const stubbornManager = SessionManager.inMemory(stubbornRoot);
 	extension = createExtensionHarness({ root: stubbornRoot, sessionManager: stubbornManager });
-	await extension.cell(
+
+	const original = await extension.cell(
 		[
 			"class Stubborn:",
-			"    def __setstate__(self, state):",
-			"        while True:",
-			"            try: __import__('time').sleep(60)",
-			"            except KeyboardInterrupt: pass",
+			"    def __setstate__(self, state): __import__('os')._exit(1)",
 			"stubborn = Stubborn()",
 			"stubborn.v = 1",
 			"kept = 5",
 		].join("\n"),
 	);
-	await extension.cell("print(kept)");
+
+	const stubbornBlob = join(
+		stubbornRoot,
+		"cache",
+		"pi-ipython",
+		"blobs",
+		original.details.record.entries.stubborn.blob,
+	);
+
 	await extension.shutdown("reload");
 	extension = createExtensionHarness({ root: stubbornRoot, sessionManager: stubbornManager });
 
 	try {
-		const recovered = await extension.cell("print(kept, 'stubborn' in globals())");
+		const recovered = await extension.cell("fresh = 1\nprint(kept, 'stubborn' in globals())");
 		assert.equal(recovered.details.kernelReset, true);
-		assert.match(recovered.text, /5 False/);
-		assert.match(recovered.text, /stubborn \(restore failed: .*killed the kernel; it was deleted/);
+		assert.match(recovered.text, /^5 False$/m);
+		assert.match(recovered.text, /stubborn \(loading it killed the kernel 2 times/);
+		assert.equal(existsSync(stubbornBlob), true, "a value that kills the kernel keeps its blob");
 		const next = await extension.cell("print(kept)");
 		assert.equal(next.details.kernelReset, false);
 		assert.equal(next.text.trim(), "5");
+
+		stubbornManager.branch(original.entryId);
+		const returned = await extension.cell("print(kept, 'fresh' in globals(), 'stubborn' in globals())");
+		assert.equal(returned.details.kernelReset, false, "the skip needs no third kill");
+		assert.match(returned.text, /^5 False False$/m);
+		assert.match(returned.text, /stubborn \(loading it killed the kernel 2 times/);
 	} finally {
 		await extension.shutdown();
 	}
 
+	// The next process has no counts, but the newest record no longer names the value.
 	extension = createExtensionHarness({ root: stubbornRoot, sessionManager: stubbornManager });
 
 	try {
@@ -172,58 +219,11 @@ a1 = a2 = a3 = a4 = a5 = bytes(63 * 1024 * 1024)
 	} finally {
 		await extension.shutdown();
 	}
-
-	// Three such values exhaust the restore attempts: the cell runs on a fresh kernel and is still
-	// checkpointed, and returning to the original cell restores what the store still holds.
-	const exhaustedRoot = join(root, "exhausted");
-	mkdirSync(exhaustedRoot);
-	process.env.XDG_CACHE_HOME = join(exhaustedRoot, "cache");
-	const exhaustedManager = SessionManager.inMemory(exhaustedRoot);
-	extension = createExtensionHarness({ root: exhaustedRoot, sessionManager: exhaustedManager });
-
-	const original = await extension.cell(
-		[
-			"class Stubborn:",
-			"    def __setstate__(self, state):",
-			"        while True:",
-			"            try: __import__('time').sleep(60)",
-			"            except KeyboardInterrupt: pass",
-			"s1, s2, s3 = Stubborn(), Stubborn(), Stubborn()",
-			"s1.v, s2.v, s3.v = 1, 2, 3",
-			"kept = 5",
-		].join("\n"),
-	);
-
-	await extension.cell("print(kept)");
-	await extension.shutdown("reload");
-	extension = createExtensionHarness({ root: exhaustedRoot, sessionManager: exhaustedManager });
-
-	try {
-		const exhausted = await extension.cell("fresh = 1\nprint('kept' in globals())");
-		assert.equal(exhausted.details.kernelReset, true);
-		assert.match(exhausted.text, /killed the kernel 3 times/);
-		assert.match(exhausted.text, /^False$/m);
-		const checkpoints = join(exhaustedRoot, "cache", "pi-ipython", "checkpoints", "manifests");
-		await waitFor(() => existsSync(join(checkpoints, `${exhausted.details.checkpoint}.json`)));
-		assert.equal((await extension.cell("print(fresh)")).text.trim(), "1");
-
-		exhaustedManager.branch(original.entryId);
-
-		const returned = await extension.cell(
-			"print(kept, 'fresh' in globals(), [n for n in ('s1', 's2', 's3') if n in globals()])",
-		);
-
-		assert.equal(returned.details.kernelReset, false);
-		assert.match(returned.text, /^5 False \[\]$/m);
-		assert.match(returned.text, /killed the kernel; it was deleted/);
-	} finally {
-		await extension.shutdown();
-	}
 } finally {
 	rmSync(root, { recursive: true, force: true });
 	restoreEnvironment();
 }
 
 console.log(
-	"checkpoint limits: buffers, rebound functions, live resources, per-value/total caps, dedup and hung restore passed",
+	"checkpoint limits: buffers, rebound functions, live resources, per-value/total caps, dedup, hung load, second chance after one kill and skip after two kills passed",
 );

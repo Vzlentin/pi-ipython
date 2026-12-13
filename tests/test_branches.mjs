@@ -16,7 +16,7 @@ delete process.env.PI_IPYTHON_PERSISTENCE;
 const manager = SessionManager.inMemory(root);
 const startup = (event) => event.startupCode.push("startup_only = 7");
 let extension = createExtensionHarness({ root, sessionManager: manager, startup });
-const manifestPath = (id) => join(cache, "pi-ipython", "checkpoints", "manifests", `${id}.json`);
+const blobs = join(cache, "pi-ipython", "blobs");
 
 // Longer than the tool's line limit, so the result keeps only the tail and saves the full output.
 const longOutput = (label) => Array.from({ length: 3000 }, (_, index) => `${label} ${index}\n`).join("");
@@ -94,17 +94,26 @@ try {
 	assert.equal(existsSync(dirname(forkSaved)), false);
 	assert.equal(readFileSync(mainSaved, "utf8"), longOutput("main"));
 
-	// If the nearest manifest was evicted, restore the next committed ancestor.
-	const older = await extension.cell("older_only = 1");
-	const newest = await extension.cell("newest_only = 2");
-	await waitFor(() => existsSync(manifestPath(newest.details.checkpoint)));
-	rmSync(manifestPath(newest.details.checkpoint));
+	// Two branches with the same count of cells keep their own namespaces.
+	const forkPoint = extension.user("try two values");
+	const branchA = await extension.cell("branch_value = 'A'");
+	manager.branch(forkPoint);
+	const branchB = await extension.cell("branch_value = 'B'");
+	manager.branch(branchA.entryId);
+	assert.match((await extension.cell("print(branch_value)")).text, /^A$/m);
+	manager.branch(branchB.entryId);
+	assert.match((await extension.cell("print(branch_value)")).text, /^B$/m);
+
+	// A blob that left the cache gives one line for its name, and the other names restore.
+	const older = await extension.cell("older_only = 'older'");
+	const newest = await extension.cell("newest_only = 'newest'");
+	rmSync(join(blobs, newest.details.record.entries.newest_only.blob));
 	manager.branch(older.entryId);
-	assert.match((await extension.cell("print(older_only, 'newest_only' in globals())")).text, /1 False/);
+	assert.match((await extension.cell("print(older_only, 'newest_only' in globals())")).text, /older False/);
 	manager.branch(newest.entryId);
-	const fallback = await extension.cell("print(older_only, 'newest_only' in globals())");
-	assert.match(fallback.text, /1 False/);
-	assert.match(fallback.text, /newest checkpoint.*unavailable; used an older one/i);
+	const expired = await extension.cell("print(older_only, 'newest_only' in globals())");
+	assert.match(expired.text, /older False/);
+	assert.match(expired.text, /newest_only \(expired from the cache, run its cell again\)/);
 
 	// A crash produces no result checkpoint; the next call restores the latest committed cell.
 	await extension.cell("stable = 123");
@@ -115,13 +124,20 @@ try {
 	assert.match(recovered.text, /ipython_state_restored/);
 
 	// A failed save leaves live state alone while reporting that the result is uncommitted.
-	const manifests = join(cache, "pi-ipython", "checkpoints", "manifests");
-	chmodSync(manifests, 0o500);
-	const unsaved = await extension.cell("unsaved_live = 77");
-	const stillLive = await extension.cell("print(unsaved_live)"); // runs after the failed save
-	chmodSync(manifests, 0o700);
-	assert.equal(existsSync(manifestPath(unsaved.details.checkpoint)), false);
+	chmodSync(blobs, 0o500);
+	let unsaved;
+	let stillLive;
+
+	try {
+		unsaved = await extension.cell("unsaved_live = 77");
+		stillLive = await extension.cell("print(unsaved_live)");
+	} finally {
+		chmodSync(blobs, 0o700);
+	}
+
+	assert.equal(unsaved.details.record, undefined);
 	assert.match(stillLive.text, /77/);
+	assert.doesNotMatch(stillLive.text, /ipython_state_restored/);
 	assert.match(stillLive.text, /checkpoint for the previous cell was not saved/i);
 
 	// Consecutive calls on one branch do not restore and preserve unpicklable identity.
@@ -315,7 +331,7 @@ try {
 	}
 } finally {
 	try {
-		chmodSync(join(cache, "pi-ipython", "checkpoints", "manifests"), 0o700);
+		chmodSync(blobs, 0o700);
 	} catch {}
 
 	await extension.shutdown("quit");
@@ -324,5 +340,5 @@ try {
 }
 
 console.log(
-	"branches: edit, empty branch, later leaf, fork, fallback, crash, failed save, no-op sync, codemode cells and saved output passed",
+	"branches: edit, empty branch, later leaf, fork, same-count branches, expired blob, crash, failed save, no-op sync, codemode cells and saved output passed",
 );

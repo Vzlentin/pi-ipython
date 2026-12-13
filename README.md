@@ -99,9 +99,9 @@ Good to know:
 
 ## Checkpoints
 
-After each cell, the extension saves the variables of the kernel in the background. Before the next cell, it restores the latest checkpoint of the current conversation branch, if the kernel does not already have it. The result after a restore names the cell it came from, the names it restored and the values it skipped.
+After each cell, the extension saves the variables of the kernel, and the result waits for the save. The result keeps the checkpoint record: an ID, the cell number, and the saved and skipped names. Before the next cell, the extension restores the newest record of the current conversation branch, if the kernel does not already have it. The result after a restore names the cell it came from, the names it restored and the names it skipped.
 
-Cells that other tools run, such as `codemode` scripts, are checkpointed too. Their checkpoint goes into an `ipython-checkpoint` entry of the session, because Pi does not save their results.
+Cells that other tools run, such as `codemode` scripts, are checkpointed too. Their record goes into an `ipython-state` entry of the session, because Pi does not save their results.
 
 What a checkpoint keeps:
 
@@ -120,12 +120,14 @@ Each name is saved on its own, so two names for one object come back as two obje
 
 When something goes wrong:
 
-- A failed save does not change the live kernel. The next result reports it.
-- When the newest checkpoint of a branch is gone, the next older one is used. A branch with no cells goes back to the startup state of the kernel.
-- A cancelled restore runs again with the next cell. A restore that fails or times out does not, and the cell runs on what the restore left.
-- When a value kills the kernel during a restore, that value is deleted from the store, and the restore runs again on a new kernel, up to 3 times.
+- A failed or cancelled save does not change the live kernel. The next result reports a failed save.
+- A branch with no cells goes back to the startup state of the kernel.
+- When the saved value of a name is not in the cache, the restore gives one line for that name, and the other names restore.
+- Each name loads in its own call, with a limit of 10 seconds. A load that fails or times out gives one line for that name.
+- A cancelled restore runs again with the next cell.
+- When a value kills the kernel during a restore, the restore runs again on a new kernel. The first kill gives the value a second chance. After the second kill, the restore skips the value with one line. Pi keeps these counts in memory until the session ends. The saved value stays in the cache.
 
-Checkpoints are in `${XDG_CACHE_HOME:-~/.cache}/pi-ipython/checkpoints/`, and each value is stored once. Checkpoints unused for 30 days are deleted. Above 2 GiB, the least recently used ones are deleted first. One lock covers every session, so a slow `__setstate__` during a restore can block other sessions for up to 13 seconds.
+Saved values are in `${XDG_CACHE_HOME:-~/.cache}/pi-ipython/blobs/`, one cache for the machine, and each value is stored once. The extension does not delete them yet.
 
 To turn checkpoints off, set an environment variable:
 
@@ -141,7 +143,7 @@ Or add `.pi/pi-ipython.json` to the working directory, or to a parent folder up 
 
 This turns off all checkpoint saves and restores. It does not delete the cache.
 
-Pickles can run code when they load, and can hold sensitive data. The store folders are `0700` and the files `0600`. The store refuses symlinks, paths that you do not own or that are not private, and malformed checkpoint IDs. Do not put files from others in the cache, and do not share it with another user.
+Pickles can run code when they load, and can hold sensitive data. The store folders are `0700` and the files `0600`. The store refuses symlinks, paths that you do not own or that are not private, and records with malformed values. Do not put files from others in the cache, and do not share it with another user.
 
 ## Security
 
@@ -225,7 +227,8 @@ await tool.close();
 Differences from Pi:
 
 - Each conversation gets its own kernel, in the working directory of the conversation. A kernel with no cell for 5 minutes stops. Its saved full-output files go with it. `ipython(host, { idleTimeoutMs })` sets another time.
-- Each cell waits until its checkpoint is on disk. Then it adds the checkpoint ID to `pi-ipython.state`, a rewindable document of the conversation. A fork copies the document as of its fork entry. A fork, a store that opens again after a crash, or the next kernel after an idle stop, restores the latest checkpoint of its own history.
+- Each cell waits until its saved values are on disk. Then it commits its record to `pi-ipython.state`, a rewindable document of the conversation. A fork reads the document as of its fork entry. A fork, a store that opens again after a crash, or the next kernel after an idle stop, restores the record of its own history.
+- The kernel kills of each value are in `pi-ipython.kills`, a document of the conversation that keeps only its latest value. A fork starts with the counts of its parent.
 - Kernel resets, restore notes and the truncation line are diagnostics, which the host shows after the output.
 - A tool that runs a cell through `api.executeTool` gets the result object of [Codemode scripts](#codemode-scripts) as `structuredOutput`.
 - `ipython:kernel-starting` also has `conversationId`. Each cell also emits `ipython:cell-start` with `{ conversationId, api, context }` before it runs, and `ipython:cell-end` with `{ conversationId }` after it ends, also when it fails. While the cell runs, a listener can use `api.commit(..., context)`, for example to create a conversation owned by `api.taskId`.
