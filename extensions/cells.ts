@@ -1,28 +1,64 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { Value } from "typebox/value";
 import { JUPYTER_DATA_DIR } from "../core/python.ts";
 
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const PLACE_TIMEOUT_MS = 10_000;
+const PID_WAIT_MS = 2_000;
+const STOP_GRACE_MS = 1_500;
+const POLL_MS = 25;
+const execFileAsync = promisify(execFile);
 
 function shellQuote(value: string): string {
 	return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-// The parts of Herdr's JSON results that the viewer uses.
-const HerdrId = Type.String({ minLength: 1 });
+/** Splits `MULTIPLEXER` like harness does, or falls back to `harness place`. */
+function multiplexerCommand() {
+	const words = (process.env.MULTIPLEXER ?? "").split(/\s+/u).filter((word) => word !== "");
 
-const CurrentPane = Type.Object({
-	pane: Type.Object({ pane_id: HerdrId, tab_id: HerdrId, workspace_id: HerdrId }),
-});
+	if (words.length > 0) return { command: words[0], prefix: [...words.slice(1), "side", "--"], fallback: false };
 
-const CreatedTab = Type.Object({ tab: Type.Object({ tab_id: HerdrId }) });
-const CreatedTabPane = Type.Object({ root_pane: Type.Object({ pane_id: HerdrId }) });
-const MovedPane = Type.Object({ move_result: Type.Object({ pane: Type.Object({ pane_id: HerdrId }) }) });
+	return { command: "harness", prefix: ["place", "side", "--"], fallback: true };
+}
+
+function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function sendSignal(target: number, signal: NodeJS.Signals): void {
+	try {
+		process.kill(target, signal);
+	} catch {}
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.resolve();
+
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
 
 /** Removes the C0 controls except tab and newline, DEL and the C1 controls. */
 function withoutControlCharacters(value: string): string {
@@ -40,7 +76,6 @@ function withoutControlCharacters(value: string): string {
 export class CellsView {
 	private readonly pi: ExtensionAPI;
 	private directory?: string;
-	private paneId?: string;
 	private connectionFile?: string;
 	private toggling?: Promise<void>;
 	private disposed = false;
@@ -67,6 +102,14 @@ export class CellsView {
 		}
 
 		return join(this.directory, "cells.txt");
+	}
+
+	private pidPath(): string | undefined {
+		return this.directory ? join(this.directory, "console.pid") : undefined;
+	}
+
+	private connectionCopyPath(): string | undefined {
+		return this.directory ? join(this.directory, "kernel.json") : undefined;
 	}
 
 	private append(value: string): void {
@@ -111,32 +154,79 @@ export class CellsView {
 		this.latestOutput = "";
 	}
 
-	private async herdr(args: string[], timeout = 5_000, signal?: AbortSignal): Promise<any> {
-		const result = await this.pi.exec("herdr", args, { timeout, signal });
+	private readPid(): number | undefined {
+		const path = this.pidPath();
 
-		if (result.code !== 0) {
-			let missing = false;
+		if (!path || !existsSync(path)) return undefined;
 
-			try {
-				missing = JSON.parse(result.stderr).error?.code === `${args[0]}_not_found`;
-			} catch {}
+		try {
+			const raw = readFileSync(path, "utf8").trim();
 
-			if (missing && (args[1] === "get" || args[1] === "close")) return undefined;
-			throw new Error(result.stderr || "Herdr command failed");
+			if (!/^\d+$/.test(raw)) return undefined;
+			const pid = Number(raw);
+
+			return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+		} catch {
+			return undefined;
 		}
-
-		if (args[1] === "wait-output") return;
-
-		return result.stdout.trim() ? JSON.parse(result.stdout).result : undefined;
 	}
 
-	private async closePane(): Promise<void> {
-		if (!this.paneId) return;
-		await this.herdr(["pane", "close", this.paneId]);
-		this.paneId = undefined;
+	/** Checks that the recorded PID is still alive and belongs to this viewer's connection file. */
+	private async liveConsole(): Promise<{ pid: number; pgid: number } | undefined> {
+		const pid = this.readPid();
+		const connectionCopy = this.connectionCopyPath();
+
+		if (!pid || !connectionCopy) return undefined;
+
+		try {
+			const { stdout } = await execFileAsync("ps", ["-ww", "-p", String(pid), "-o", "pgid=,args="], {
+				timeout: 2_000,
+			});
+
+			const match = stdout.trim().match(/^(\d+)\s+([\s\S]+)$/);
+
+			if (!match) return undefined;
+
+			// Guard against PID reuse after the user closes the console manually.
+			if (!match[2].includes(connectionCopy)) return undefined;
+			const pgid = Number(match[1]);
+
+			return { pid, pgid: Number.isSafeInteger(pgid) && pgid > 1 ? pgid : 0 };
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async waitForPidFile(): Promise<void> {
+		const deadline = Date.now() + PID_WAIT_MS;
+
+		while (Date.now() < deadline && !this.lifecycle.signal.aborted) {
+			if (this.readPid() !== undefined) return;
+			await sleep(POLL_MS, this.lifecycle.signal);
+		}
+	}
+
+	private async closeConsole(): Promise<void> {
+		const live = await this.liveConsole();
+
+		if (live) {
+			// When the pane command is its own process-group leader, signal the group so uv and euporie stop together.
+			const target = live.pgid === live.pid ? -live.pgid : live.pid;
+			sendSignal(target, "SIGTERM");
+			const deadline = Date.now() + STOP_GRACE_MS;
+
+			while (Date.now() < deadline && isProcessAlive(live.pid)) await sleep(POLL_MS);
+
+			if (isProcessAlive(live.pid) && (await this.liveConsole())?.pid === live.pid) sendSignal(target, "SIGKILL");
+		}
+
 		this.connectionFile = undefined;
 
-		if (this.directory) rmSync(join(this.directory, "kernel.json"), { force: true });
+		if (this.directory) {
+			rmSync(join(this.directory, "console.pid"), { force: true });
+			rmSync(join(this.directory, "console.pid.tmp"), { force: true });
+			rmSync(join(this.directory, "kernel.json"), { force: true });
+		}
 	}
 
 	toggle(cwd: string, connectionFile: string): Promise<void> {
@@ -151,26 +241,27 @@ export class CellsView {
 	private async togglePane(cwd: string, connectionFile: string): Promise<void> {
 		if (this.disposed) return;
 
-		if (process.env.HERDR_ENV !== "1") throw new Error("/cells requires a Herdr pane.");
-
 		if (this.failure) throw new Error(`Cell history unavailable: ${this.failure}`);
 
-		if (this.paneId) {
-			const existing = await this.herdr(["pane", "get", this.paneId]);
+		if (this.connectionFile) {
+			const existing = await this.liveConsole();
 			const sameConnection = connectionFile === this.connectionFile;
-			await this.closePane();
+			await this.closeConsole();
 
 			if (existing && sameConnection) return;
 		}
 
 		const file = this.file();
+		const dir = dirname(file);
 		// Keep a private copy: if the kernel exits during launch, the console must not create a new kernel.
-		const connectionCopy = join(dirname(file), "kernel.json");
+		const connectionCopy = join(dir, "kernel.json");
+		const pidFile = join(dir, "console.pid");
+		const pidTemp = `${pidFile}.tmp`;
+		rmSync(pidFile, { force: true });
+		rmSync(pidTemp, { force: true });
 		writeFileSync(connectionCopy, readFileSync(connectionFile), { mode: 0o600 });
 
-		// History stays in terminal scrollback; Euporie renders new cells without replaying old code.
-		// Shell aliases can open a pager and block the console launch.
-		const command = `/bin/cat ${shellQuote(file)}; exec ${[
+		const euporie = [
 			// Euporie needs a discoverable kernelspec even when attaching to an existing kernel.
 			"env",
 			`JUPYTER_PATH=${JUPYTER_DATA_DIR}`,
@@ -193,66 +284,44 @@ export class CellsView {
 			"--no-lsp",
 		]
 			.map(shellQuote)
-			.join(" ")}`;
+			.join(" ");
 
-		// ponytail: after a kernel reset, repeat /cells to reconnect; automate only if this becomes disruptive.
-		const current = await this.herdr(["pane", "current", "--current"]);
+		// History stays in terminal scrollback; Euporie renders new cells without replaying old code.
+		// Shell aliases can open a pager and block the console launch.
+		const script = [
+			`printf '%s\\n' "$$" > ${shellQuote(pidTemp)} && mv -f ${shellQuote(pidTemp)} ${shellQuote(pidFile)}`,
+			`printf '\\033[2J\\033[3J\\033[H'`,
+			`/bin/cat ${shellQuote(file)}`,
+			`exec ${euporie}`,
+		].join("; ");
 
-		if (!Value.Check(CurrentPane, current)) throw new Error("Herdr did not return the calling pane.");
-		const target = current.pane;
-
-		const staging = await this.herdr([
-			"tab",
-			"create",
-			"--workspace",
-			target.workspace_id,
-			"--cwd",
-			cwd,
-			"--label",
-			"Starting IPython viewer",
-			"--no-focus",
-		]);
-
-		if (!Value.Check(CreatedTab, staging)) throw new Error("Herdr did not return a tab ID.");
-		const tabId = staging.tab.tab_id;
+		const { command, prefix, fallback } = multiplexerCommand();
 
 		try {
-			if (!Value.Check(CreatedTabPane, staging)) throw new Error("Herdr did not return a pane ID.");
-			const paneId = staging.root_pane.pane_id;
-			this.paneId = paneId;
-			// Replace the shell so quitting the viewer cannot leave a reusable shell that we later close.
-			await this.herdr(["pane", "rename", paneId, "IPython console"]);
-			await this.herdr(["pane", "run", paneId, `printf '\\033[2J\\033[3J\\033[H'; ${command}`]);
-			await this.herdr(
-				["pane", "wait-output", paneId, "--source", "visible", "--regex", "In \\[\\d*\\]:", "--timeout", "120000"],
-				125_000,
-				this.lifecycle.signal,
-			);
+			const result = await this.pi.exec(command, [...prefix, "sh", "-c", script], {
+				cwd,
+				timeout: PLACE_TIMEOUT_MS,
+				signal: this.lifecycle.signal,
+			});
+
+			if (result.code !== 0) {
+				const detail = result.stderr.trim() || result.stdout.trim();
+
+				if (detail) throw new Error(detail);
+
+				if (fallback) throw new Error("No multiplexer is known: set MULTIPLEXER or install harness.");
+				throw new Error(`${command} exited with code ${result.code}`);
+			}
+
+			await this.waitForPidFile();
 
 			if (this.disposed) throw new Error("IPython viewer startup cancelled");
 
-			const moved = await this.herdr([
-				"pane",
-				"move",
-				paneId,
-				"--tab",
-				target.tab_id,
-				"--split",
-				"right",
-				"--target-pane",
-				target.pane_id,
-				"--no-focus",
-			]);
-
-			if (!Value.Check(MovedPane, moved)) throw new Error("Herdr did not return the moved pane ID.");
-			this.paneId = moved.move_result.pane.pane_id;
+			// ponytail: after a kernel reset, repeat /cells to reconnect; automate only if this becomes disruptive.
 			this.connectionFile = connectionFile;
 		} catch (error) {
-			await this.closePane().catch(() => {});
+			await this.closeConsole().catch(() => {});
 			throw error;
-		} finally {
-			// Moving the only pane normally removes this tab already.
-			await this.herdr(["tab", "close", tabId]);
 		}
 	}
 
@@ -262,7 +331,7 @@ export class CellsView {
 		await this.toggling?.catch(() => {});
 
 		try {
-			await this.closePane();
+			await this.closeConsole();
 		} finally {
 			if (this.directory) rmSync(this.directory, { recursive: true, force: true });
 		}

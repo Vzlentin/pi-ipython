@@ -22,10 +22,10 @@ What you get:
 - Top-level `await` and IPython magics.
 - Figures sent back to the model as images.
 - `hs`, a small pandas toolkit to load, save, inspect and check data, ready in every kernel.
-- `/cells` in Herdr: a live IPython console on the same kernel.
+- `/cells`: a live IPython console beside Pi on the same kernel.
 - A Python 3.12 environment of its own, separate from your project.
 
-[pi-rlm](https://github.com/Vzlentin/pi-rlm) adds recursive model calls on top of this tool. Hosts built on pi-durable get the same tool, see [pi-durable hosts](#pi-durable-hosts).
+`@vzlentin/harness` adds recursive model calls on top of this tool. Hosts built on pi-durable get the same tool, see [pi-durable hosts](#pi-durable-hosts).
 
 ## Install
 
@@ -83,7 +83,9 @@ Checkpoints skip `hs`, so do not use `hs` as a variable name. A value that you b
 
 ## `/cells`: a console on the kernel
 
-In interactive Pi inside Herdr, `/cells` or `Ctrl+Shift+I` opens an IPython console on the right, attached to the same kernel. Run it again to close it. Your focus stays in Pi.
+In interactive Pi, `/cells` or `Ctrl+Shift+I` opens an IPython console beside Pi, attached to the same kernel. Run it again to close it. Your focus stays in Pi.
+
+`/cells` opens the pane through `MULTIPLEXER` if set (called as `<words...> side -- <argv...>`), and otherwise falls back to `harness place side -- <argv...>` on `PATH`.
 
 The console first prints the cells run so far: code, output, progress, errors and reset notices. Then it shows each new cell live. You can type at its prompt, for example `%whos`, `%history -o` or a variable name. `Ctrl+Enter` runs the code.
 
@@ -192,7 +194,7 @@ interface KernelStartingEvent {
 - If a startup snippet fails, the kernel start fails.
 - Names that startup code defines are not checkpointed.
 
-pi-rlm uses this hook to set up `rlm` in the kernel.
+`@vzlentin/harness` uses this hook to set up `rlm` in the kernel.
 
 ### Cell events
 
@@ -213,14 +215,13 @@ Hosts that run agents on [pi-durable](https://www.npmjs.com/package/@earendil-wo
 
 Node does not strip types from files under `node_modules`. For hosts that install the package there, the `pi-ipython/durable` export gives the same tool as JS. The `prepare` script builds it into `dist/` with Node's own type stripping, so the build needs no dev dependency. npm runs `prepare` when it installs the package from Git. pnpm runs it for a Git dependency only when `allowBuilds` in `pnpm-workspace.yaml` allows that dependency. The export has no type declarations.
 
-The host passes in its own pi-durable and pi-ai modules and its event bus, so the package loads no second copy of either:
+The host passes in its own pi-durable module and its event bus, so the package loads no second copy of pi-durable:
 
 ```ts
-import * as ai from "@earendil-works/pi-ai";
 import * as durable from "@earendil-works/pi-durable";
 import ipython from "pi-ipython/durable";
 
-const tool = ipython({ durable, ai, events });
+const tool = ipython({ durable, events });
 for (const extension of tool.extensions) registry.install(extension);
 
 // When the host stops: stop every kernel.
