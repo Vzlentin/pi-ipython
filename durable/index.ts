@@ -5,10 +5,9 @@
  * conversation is a rewindable document, so a fork, a store reopened after a crash, or the next kernel after an idle stop,
  * restores the namespace of its own history.
  *
- * The host passes its pi-durable and pi-ai modules, so this package loads no second copy of either. It also passes the
- * event bus that its other extensions share; pi-rlm adds its kernel setup there on `ipython:kernel-starting`.
+ * The host passes its pi-durable module, so this package loads no second copy of it. It also passes the
+ * event bus that its other extensions share; `@vzlentin/harness` adds its RLM setup there on `ipython:kernel-starting`.
  */
-import type * as Ai from "@earendil-works/pi-ai";
 import type * as Durable from "@earendil-works/pi-durable";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { CELL_PARAMETERS, CELL_RESULT_SCHEMA, cellResult, DESCRIPTION } from "../core/cell.ts";
@@ -38,7 +37,6 @@ export interface DurableEvents {
 
 export interface DurableHost {
 	readonly durable: typeof Durable;
-	readonly ai: typeof Ai;
 	readonly events: DurableEvents;
 }
 

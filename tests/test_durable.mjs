@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import * as ai from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import * as durable from "@earendil-works/pi-durable";
@@ -78,9 +77,6 @@ const caller = durable.defineTool({
 		return { output: [{ type: "text", text: "called" }] };
 	},
 });
-
-/** The host's pi-ai without `Type`, as pi-ai 1.5.0 exports it. The entry must not need it. */
-const { Type: _type, ...hostAi } = ai;
 
 /** The JSON Schemas that models and nested callers see, equal to the TypeBox JSON of earlier releases. */
 const PARAMETERS = {
@@ -147,7 +143,7 @@ async function openHost(options, factory = ipython) {
 			.catch(() => {})
 			.finally(() => writeFileSync(`${marker}.done`, ""));
 	});
-	const tool = factory({ durable, ai: hostAi, events }, options);
+	const tool = factory({ durable, events }, options);
 	const [ipythonTool] = tool.extensions[0].tools;
 	assert.deepEqual(ipythonTool.parameters, PARAMETERS);
 	assert.deepEqual(ipythonTool.structuredOutputSchema, STRUCTURED_OUTPUT);
@@ -672,7 +668,7 @@ time.sleep(60)`,
 	}
 
 	// A bad cache limit fails when the host builds the tool, not at the first cell.
-	assert.throws(() => ipython({ durable, ai, events: new EventEmitter() }, { cache: { maxBytes: 0 } }), RangeError);
+	assert.throws(() => ipython({ durable, events: new EventEmitter() }, { cache: { maxBytes: 0 } }), RangeError);
 
 	// A host sets the cache limits. A blob that they expire gives one line for its name, and the other names restore.
 	host = await openHost({ cache: { maxAgeMs: 24 * 60 * 60 * 1000 } });

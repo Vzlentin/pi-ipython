@@ -153,8 +153,8 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 	};
 
 	const toggleCells = async (ctx: ExtensionContext) => {
-		if (ctx.mode !== "tui" || process.env.HERDR_ENV !== "1") {
-			ctx.ui.notify("/cells requires interactive Pi in Herdr.", "warning");
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify("/cells requires interactive Pi.", "warning");
 
 			return;
 		}
@@ -172,11 +172,11 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 	};
 
 	pi.registerCommand("cells", {
-		description: "Toggle an IPython console on the kernel in Herdr: recorded history, live cells, and your own input",
+		description: "Toggle an IPython console on the kernel: recorded history, live cells, and your own input",
 		handler: async (_args, ctx) => toggleCells(ctx),
 	});
 	pi.registerShortcut("ctrl+shift+i", {
-		description: "Toggle the IPython console in Herdr",
+		description: "Toggle the IPython console",
 		handler: toggleCells,
 	});
 
@@ -188,7 +188,7 @@ export default function ipythonExtension(pi: ExtensionAPI) {
 		ctx: ExtensionToolContext,
 	): Promise<AgentToolResult<IpythonDetails>> => {
 		const { kernel, state } = getRuntime(ctx);
-		const transcript = ctx.mode === "tui" && process.env.HERDR_ENV === "1" ? cells : undefined;
+		const transcript = ctx.mode === "tui" ? cells : undefined;
 		transcript?.begin(params.code);
 		let latestOutput = "";
 		let lastUpdate = 0;

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KernelLostError, KernelRuntime } from "../core/kernel-runtime.ts";
+import { PYTHON_PATH } from "../core/python.ts";
 import { runKernel, waitFor } from "./helpers.mjs";
 
 // A bridge that speaks the stdio protocol without a kernel. PI_IPYTHON_FAKE_BRIDGE names the message to break, and
@@ -93,8 +94,30 @@ try {
 
 assert.ok(bridges().every(exited));
 
+// A missing bridge script (for example after an in-place package update) fails before provisioning with a reload hint.
+let emittedStart = false;
+
+const missingBridge = new KernelRuntime(
+	{
+		events: {
+			emit() {
+				emittedStart = true;
+			},
+		},
+	},
+	[],
+	[PYTHON_PATH, "-I", join(directory, "missing-bridge.py")],
+);
+
+try {
+	await assert.rejects(runKernel(missingBridge, "1", cwd), /IPython bridge file is missing.*\/reload/);
+	assert.equal(emittedStart, false);
+} finally {
+	await missingBridge.shutdown();
+}
+
 rmSync(directory, { recursive: true, force: true });
 
 console.log(
-	"protocol: invalid ready and result messages fail at once, the next start recovers, and images are bounded",
+	"protocol: missing bridge fails with reload hint, invalid ready and result messages fail at once, the next start recovers, and images are bounded",
 );

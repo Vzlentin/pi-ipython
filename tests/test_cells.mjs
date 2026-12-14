@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,102 +7,113 @@ import { promisify } from "node:util";
 import { KernelRuntime } from "../core/kernel-runtime.ts";
 import { CellsView } from "../extensions/cells.ts";
 import ipythonExtension from "../extensions/ipython.ts";
+import { preserveEnvironment, waitFor } from "./helpers.mjs";
 
-const originalHerdr = process.env.HERDR_ENV;
+const restoreEnvironment = preserveEnvironment("MULTIPLEXER", "HERDR_ENV", "PI_IPYTHON_PERSISTENCE");
 
-process.env.HERDR_ENV = "1";
+delete process.env.MULTIPLEXER;
 
-const calls = [];
-const panes = new Set();
-const tabs = new Map();
-const readyPanes = new Set();
-let nextPane = 0;
-let failRun = false;
-let failGet = false;
-let failWait = false;
-let failMove = false;
-let onWait;
-
-const pi = {
-	async exec(command, args, options) {
-		assert.equal(command, "herdr");
-		calls.push(args);
-		const [group, action, id] = args;
-		assert.equal(options.timeout, action === "wait-output" ? 125000 : 5000);
-
-		if (action === "run") assert.match(args[3], /^printf '\\033\[2J\\033\[3J\\033\[H'; \/bin\/cat '[^']+'; exec /);
-		let result = {};
-
-		if (action === "current") {
-			assert.ok(args.includes("--current"));
-			result = { pane: { pane_id: "caller", tab_id: "caller-tab", workspace_id: "workspace" } };
-		} else if (group === "tab" && action === "create") {
-			assert.ok(args.includes("--no-focus"));
-			assert.equal(args[args.indexOf("--cwd") + 1], process.cwd());
-			assert.equal(args[args.indexOf("--workspace") + 1], "workspace");
-			const pane_id = `opaque-pane-${++nextPane}`;
-			const tab_id = `staging-${nextPane}`;
-			panes.add(pane_id);
-			tabs.set(tab_id, pane_id);
-			result = { root_pane: { pane_id }, tab: { tab_id } };
-		} else if ((action === "run" && failRun) || (action === "get" && failGet) || (action === "move" && failMove)) {
-			return { code: 1, stderr: "Herdr unavailable", stdout: "" };
-		} else if (group === "tab") {
-			assert.equal(action, "close");
-
-			if (!tabs.has(id)) return { code: 1, stderr: JSON.stringify({ error: { code: "tab_not_found" } }), stdout: "" };
-			panes.delete(tabs.get(id));
-			tabs.delete(id);
-		} else if (!panes.has(id)) {
-			return { code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found" } }), stdout: "" };
-		} else if (action === "wait-output") {
-			assert.equal(args[args.indexOf("--source") + 1], "visible");
-			assert.equal(args[args.indexOf("--timeout") + 1], "120000");
-			assert.equal(args[args.indexOf("--regex") + 1], "In \\[\\d*\\]:");
-
-			if (options.signal.aborted) throw new Error("startup cancelled");
-
-			if (onWait) {
-				onWait();
-				await new Promise((_resolve, reject) =>
-					options.signal.addEventListener("abort", () => reject(new Error("startup cancelled")), { once: true }),
-				);
-			}
-
-			if (failWait) return { code: 1, stdout: "", stderr: "viewer readiness timeout" };
-			readyPanes.add(id);
-
-			return { code: 0, stdout: "viewer prompt (not JSON)", stderr: "" };
-		} else if (action === "move") {
-			assert.ok(readyPanes.has(id));
-			assert.ok(args.includes("--no-focus"));
-			assert.equal(args[args.indexOf("--tab") + 1], "caller-tab");
-			assert.equal(args[args.indexOf("--target-pane") + 1], "caller");
-			assert.equal(args[args.indexOf("--split") + 1], "right");
-			panes.delete(id);
-			panes.add(`${id}-moved`);
-
-			for (const [tab, pane] of tabs) if (pane === id) tabs.delete(tab);
-			result = { move_result: { pane: { pane_id: `${id}-moved` } } };
-		} else if (action === "close") {
-			panes.delete(id);
-		}
-
-		return { code: 0, stdout: action === "rename" || action === "run" ? "" : JSON.stringify({ result }), stderr: "" };
-	},
-};
+delete process.env.HERDR_ENV;
 
 const connectionDirectory = mkdtempSync(join(tmpdir(), "pi-cells-test-"));
 const firstConnection = join(connectionDirectory, "first.json");
 const secondConnection = join(connectionDirectory, "second.json");
+const childPidLog = join(connectionDirectory, "uv-children.pids");
 
 writeFileSync(firstConnection, JSON.stringify({ key: "test-key", iopub_port: 12345 }));
 
 writeFileSync(secondConnection, JSON.stringify({ key: "next-test-key", iopub_port: 23456 }));
 
-const cwd = process.cwd();
+// Fake `uv` that behaves like `uv tool run`: spawns a child process in the same process group and waits for it.
+const uvPath = join(connectionDirectory, "uv");
 
+writeFileSync(
+	uvPath,
+	`#!/bin/sh
+sleep 60 &
+child=$!
+printf '%s\\n' "$child" >> '${childPidLog}'
+trap 'kill "$child" 2>/dev/null; exit 0' TERM INT
+wait "$child"
+`,
+	{ mode: 0o700 },
+);
+
+const isAlive = (pid) => {
+	try {
+		process.kill(pid, 0);
+
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+const readChildPids = () =>
+	existsSync(childPidLog) ? readFileSync(childPidLog, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
+
+const calls = [];
+const lastScript = () => calls.at(-1).args.at(-1);
+const spawned = [];
+let failPlace;
+let onPlace;
+
+const pi = {
+	async exec(command, args, options) {
+		calls.push({ command, args, cwd: options.cwd, timeout: options.timeout });
+		assert.equal(options.timeout, 10_000);
+
+		if (onPlace) {
+			onPlace();
+			await new Promise((_resolve, reject) =>
+				options.signal.addEventListener("abort", () => reject(new Error("placement cancelled")), { once: true }),
+			);
+		}
+
+		if (failPlace) return failPlace;
+
+		const separator = args.indexOf("--");
+		assert.notEqual(separator, -1);
+		const placed = args.slice(separator + 1);
+		assert.equal(placed[0], "sh");
+		assert.equal(placed[1], "-c");
+
+		// Detached matches Rex/hc PTY panes where the placed command is its own process-group leader.
+		const child = spawn(placed[0], placed.slice(1), {
+			cwd: options.cwd,
+			detached: true,
+			stdio: "ignore",
+			env: { ...process.env, PATH: `${connectionDirectory}:${process.env.PATH}` },
+		});
+
+		child.unref();
+		spawned.push(child);
+
+		return { code: 0, stdout: "", stderr: "" };
+	},
+};
+
+const cleanupSpawned = () => {
+	for (const child of spawned) {
+		if (child.pid && isAlive(child.pid)) {
+			try {
+				process.kill(-child.pid, "SIGKILL");
+			} catch {}
+		}
+	}
+
+	for (const pid of readChildPids()) {
+		if (isAlive(pid)) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {}
+		}
+	}
+};
+
+const cwd = process.cwd();
 const view = new CellsView(pi);
+let unrelated;
 
 try {
 	view.begin("print('hello')\n42");
@@ -113,20 +124,32 @@ try {
 	view.output("");
 	view.output("\x1b[31mreplacement\x1b[0m\n\x1b]52;c;clipboard\x07\x00");
 	view.finish("ok");
+
+	// Without MULTIPLEXER, /cells falls back to `harness place side -- ...`.
 	await Promise.all([view.toggle(cwd, firstConnection), view.toggle(cwd, firstConnection)]);
-	assert.equal(panes.size, 1);
-	assert.equal(nextPane, 1);
-	const command = calls.find((args) => args[1] === "run")[3];
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].command, "harness");
+	assert.deepEqual(calls[0].args.slice(0, 3), ["place", "side", "--"]);
+	assert.equal(calls[0].cwd, cwd);
+
+	const script = calls[0].args.at(-1);
 	assert.match(
-		command,
+		script,
 		/; \/bin\/cat '[^']+'; exec 'env' 'JUPYTER_PATH=[^']+\/pi-ipython\/python\/[0-9a-f]{16}\/share\/jupyter' 'uv' 'tool' 'run' .*'--from' 'euporie==2\.10\.4' 'euporie-console' '--connection-file' /,
 	);
 	assert.match(
-		command,
+		script,
 		/'--kernel-name' 'python3' '--show-remote-inputs' '--show-remote-outputs' '--no-mouse-support' '--no-lsp'$/,
 	);
-	const file = command.match(/cat '([^']+)';/)[1];
+
+	const file = script.match(/cat '([^']+)';/)[1];
+	const pidFile = join(dirname(file), "console.pid");
+	const connectionCopy = script.match(/'--connection-file' '([^']+)'/)[1];
 	assert.equal(statSync(file).mode & 0o777, 0o600);
+	assert.equal(statSync(connectionCopy).mode & 0o777, 0o600);
+	assert.notEqual(connectionCopy, firstConnection);
+	assert.equal(readFileSync(connectionCopy, "utf8"), readFileSync(firstConnection, "utf8"));
+
 	const text = readFileSync(file, "utf8");
 	assert.match(text, />>> print\('hello'\)\n\.\.\. 42/);
 	assert.equal(text.split("hello\n").length - 1, 1);
@@ -138,97 +161,126 @@ try {
 	assert.equal(text.includes("\x00"), false);
 	assert.match(text, /Cell 1 \| ok/);
 
+	// The console and its child process are both running, and toggle OFF reaps the process group.
+	const firstPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(firstPid));
+	await waitFor(() => readChildPids().length >= 1);
+	const firstChildPid = readChildPids().at(-1);
+	assert.ok(isAlive(firstChildPid));
+
 	// A shell alias must not replace history output with an interactive pager.
-	writeFileSync(join(connectionDirectory, "uv"), "#!/bin/sh\nprintf 'viewer started\\n'\n", { mode: 0o700 });
+	const aliasDir = mkdtempSync(join(connectionDirectory, "alias-"));
+	writeFileSync(join(aliasDir, "uv"), "#!/bin/sh\nprintf 'viewer started\\n'\n", { mode: 0o700 });
+	const aliasScript = script.replace(pidFile, join(aliasDir, "alias.pid"));
 
 	const launched = await promisify(execFile)(
 		"bash",
-		["--noprofile", "--norc", "-c", 'shopt -s expand_aliases\nalias cat=false\neval "$1"', "cells-test", command],
-		{ env: { ...process.env, PATH: `${connectionDirectory}:${process.env.PATH}` }, timeout: 5_000 },
+		["--noprofile", "--norc", "-c", 'shopt -s expand_aliases\nalias cat=false\neval "$1"', "cells-test", aliasScript],
+		{ env: { ...process.env, PATH: `${aliasDir}:${process.env.PATH}` }, timeout: 5_000 },
 	);
 
 	assert.equal(launched.stdout, `\x1b[2J\x1b[3J\x1b[H${text}viewer started\n`);
 
-	// A transient CLI failure must not forget ownership or open a second pane.
-	failGet = true;
-	await assert.rejects(view.toggle(cwd, firstConnection), /Herdr unavailable/);
-	assert.equal(panes.size, 1);
-	failGet = false;
+	// Toggle OFF kills both the uv process and its child, and cleans up pid/connection files.
 	await view.toggle(cwd, firstConnection);
-	assert.equal(panes.size, 0);
+	assert.equal(calls.length, 1);
+	await waitFor(() => !isAlive(firstPid) && !isAlive(firstChildPid));
+	assert.equal(existsSync(pidFile), false);
+	assert.equal(existsSync(connectionCopy), false);
+
+	// History continues recording while closed, and MULTIPLEXER overrides `harness place`.
+	process.env.MULTIPLEXER = "  my-mux   --pane  ";
 	view.begin("second cell while hidden");
 	view.finish("error: cancelled; kernel state lost");
 	await view.toggle(cwd, firstConnection);
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1].command, "my-mux");
+	assert.deepEqual(calls[1].args.slice(0, 3), ["--pane", "side", "--"]);
 	assert.match(readFileSync(file, "utf8"), /Cell 2 \| error: cancelled; kernel state lost/);
 
-	// Recover if the user closes the pane, then remove the file on shutdown.
-	panes.clear();
+	// If the user closes the console manually, toggling opens a fresh one instead of silently returning.
+	const secondPid = Number(readFileSync(pidFile, "utf8").trim());
+	process.kill(-secondPid, "SIGTERM");
+	await waitFor(() => !isAlive(secondPid));
 	await view.toggle(cwd, firstConnection);
-	assert.equal(panes.size, 1);
+	assert.equal(calls.length, 3);
+	const thirdPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(thirdPid));
+
+	// Guard against PID reuse: if the recorded PID now belongs to an unrelated process, do not kill it.
+	process.kill(-thirdPid, "SIGTERM");
+	await waitFor(() => !isAlive(thirdPid));
+	unrelated = spawn("sleep", ["60"], { stdio: "ignore" });
+	writeFileSync(pidFile, `${unrelated.pid}\n`);
+	await view.toggle(cwd, firstConnection);
+	assert.equal(isAlive(unrelated.pid), true, "unrelated process must not be killed on PID reuse");
+	assert.equal(calls.length, 4);
+
+	// Shutdown kills the live console, deletes the temp directory, and ignores later calls.
+	const fourthPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(fourthPid));
 	await view.shutdown();
-	assert.equal(panes.size, 0);
+	await waitFor(() => !isAlive(fourthPid));
 	assert.equal(existsSync(file), false);
 	view.begin("must not recreate the file");
 	await view.toggle(cwd, firstConnection);
 	assert.equal(existsSync(file), false);
 } finally {
+	unrelated?.kill("SIGKILL");
 	await view.shutdown();
 }
+
+// Missing harness (empty stderr) reports a clear hint, and failures clean up and recover.
+delete process.env.MULTIPLEXER;
 
 const failed = new CellsView(pi);
 
 try {
-	failRun = true;
-	await assert.rejects(failed.toggle(cwd, firstConnection), /Herdr unavailable/);
-	assert.equal(panes.size, 0);
-	failRun = false;
+	failPlace = { code: 1, stdout: "", stderr: "" };
+	await assert.rejects(failed.toggle(cwd, firstConnection), /set MULTIPLEXER or install harness/);
+
+	process.env.MULTIPLEXER = "custom-mux";
+	failPlace = { code: 1, stdout: "", stderr: "mux socket closed\n" };
+	await assert.rejects(failed.toggle(cwd, firstConnection), /mux socket closed/);
+
+	failPlace = undefined;
 	await failed.toggle(cwd, firstConnection);
-	assert.equal(panes.size, 1);
+	const pidFile = join(dirname(lastScript().match(/cat '([^']+)';/)[1]), "console.pid");
+	const livePid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(livePid));
+	await failed.shutdown();
+	await waitFor(() => !isAlive(livePid));
 } finally {
-	failRun = false;
+	failPlace = undefined;
+	delete process.env.MULTIPLEXER;
 	await failed.shutdown();
 }
 
-for (const failure of ["wait", "move"]) {
-	const failed = new CellsView(pi);
-	failWait = failure === "wait";
-	failMove = failure === "move";
-	await assert.rejects(failed.toggle(cwd, firstConnection), /timeout|Herdr unavailable/);
-	assert.equal(panes.size, 0);
-	assert.equal(tabs.size, 0);
-	failWait = failMove = false;
-	await failed.toggle(cwd, firstConnection);
-	await failed.shutdown();
-}
-
+// Shutdown racing with placement cancels startup cleanly.
 const racing = new CellsView(pi);
 
 const waiting = new Promise((resolve) => {
-	onWait = resolve;
+	onPlace = resolve;
 });
 
 const opening = racing.toggle(cwd, firstConnection);
 
 await waiting;
 
-const rejected = assert.rejects(opening, /startup cancelled/);
+const rejected = assert.rejects(opening, /placement cancelled/);
 
 await racing.shutdown();
 
 await rejected;
 
-onWait = undefined;
+onPlace = undefined;
 
-assert.equal(panes.size, 0);
-
-assert.equal(tabs.size, 0);
-
+// Transcript caps at 16 MiB.
 const limited = new CellsView(pi);
 
 try {
 	await limited.toggle(cwd, firstConnection);
-	const command = calls.filter((args) => args[1] === "run").at(-1)[3];
-	const file = command.match(/cat '([^']+)';/)[1];
+	const file = lastScript().match(/cat '([^']+)';/)[1];
 	limited.begin("output flood");
 	limited.output("x".repeat(16 * 1024 * 1024));
 	limited.note("must not append after the cap");
@@ -238,38 +290,45 @@ try {
 	await limited.shutdown();
 }
 
+// A new kernel (after a reset) replaces the running console instead of toggling it off.
 const live = new CellsView(pi);
 
 try {
 	await live.toggle(cwd, firstConnection);
-	const command = calls.filter((args) => args[1] === "run").at(-1)[3];
-	const copy = command.match(/'--connection-file' '([^']+)'/)[1];
-	assert.notEqual(copy, firstConnection);
-	assert.equal(statSync(copy).mode & 0o777, 0o600);
-	assert.equal(readFileSync(copy, "utf8"), readFileSync(firstConnection, "utf8"));
-	// A new kernel (after a reset) replaces the console instead of closing it.
-	const previousPaneCount = nextPane;
+	const script = calls.at(-1).args.at(-1);
+	const copy = script.match(/'--connection-file' '([^']+)'/)[1];
+	const pidFile = join(dirname(copy), "console.pid");
+	const firstPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(firstPid));
+	const beforeCount = calls.length;
+
 	await live.toggle(cwd, secondConnection);
-	assert.equal(nextPane, previousPaneCount + 1);
-	assert.equal(panes.size, 1);
+	assert.equal(calls.length, beforeCount + 1);
+	await waitFor(() => !isAlive(firstPid));
+	const secondPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(secondPid));
 	assert.equal(readFileSync(copy, "utf8"), readFileSync(secondConnection, "utf8"));
+
 	await live.toggle(cwd, secondConnection);
-	assert.equal(panes.size, 0);
+	await waitFor(() => !isAlive(secondPid));
 	assert.equal(existsSync(copy), false);
 	assert.equal(existsSync(firstConnection), true);
 } finally {
 	await live.shutdown();
 }
 
-// Exercise the real tool wiring without a model or a kernel process.
+// Exercise the real tool wiring without a model, a kernel process, or HERDR_ENV.
 let tool;
 let shortcut;
 const commands = new Map();
 const events = new Map();
 const notices = [];
-const originalPersistence = process.env.PI_IPYTHON_PERSISTENCE;
 
 process.env.PI_IPYTHON_PERSISTENCE = "0";
+
+delete process.env.HERDR_ENV;
+
+delete process.env.MULTIPLEXER;
 
 ipythonExtension({
 	...pi,
@@ -327,26 +386,41 @@ try {
 		};
 	};
 
+	// Non-tui modes warn on /cells without invoking a multiplexer.
+	const beforeHeadless = calls.length;
+	await commands.get("cells").handler("", { ...ctx, mode: "print" });
+	assert.equal(calls.length, beforeHeadless);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0][0], /requires interactive Pi/);
+	notices.length = 0;
+
+	// In tui mode without HERDR_ENV, cells still record history before /cells is opened.
 	const result = await tool.execute("cell", { code: "answer = 42" }, undefined, () => {}, ctx);
 	assert.equal(result.details.status, "ok");
-	// Run with the console closed, then open it: recorded history first, attached to the kernel.
 	await commands.get("cells").handler("", ctx);
 	assert.equal(connectionRequests, 1);
-	const command = calls.filter((args) => args[1] === "run").at(-1)[3];
-	assert.match(command, /'euporie-console' '--connection-file'/);
-	const file = command.match(/cat '([^']+)';/)[1];
+	const script = calls.at(-1).args.at(-1);
+	assert.match(script, /'euporie-console' '--connection-file'/);
+	const file = script.match(/cat '([^']+)';/)[1];
+	const pidFile = join(dirname(file), "console.pid");
+	const openPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(openPid));
 	assert.match(readFileSync(file, "utf8"), />>> answer = 42/);
 	assert.match(readFileSync(file, "utf8"), /streamed output/);
 	assert.match(readFileSync(file, "utf8"), /Starting IPython kernel/);
 	assert.match(readFileSync(file, "utf8"), /ipython_kernel_reset/);
+
 	await commands.get("cells").handler("", ctx);
-	assert.equal(panes.size, 0);
+	await waitFor(() => !isAlive(openPid));
+
 	await tool.execute("hidden", { code: "print('while closed')" }, undefined, () => {}, ctx);
 	await shortcut(ctx);
-	assert.equal(panes.size, 1);
+	const shortcutPid = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(isAlive(shortcutPid));
 	assert.match(readFileSync(file, "utf8"), />>> print\('while closed'\)/);
 	assert.equal(executions, 2);
 	assert.equal(connectionRequests, 3);
+
 	KernelRuntime.prototype.execute = async () => {
 		throw new Error("cancelled; kernel state lost");
 	};
@@ -357,6 +431,7 @@ try {
 	);
 	assert.match(readFileSync(file, "utf8"), /Cell 3 \| error: Error: cancelled; kernel state lost/);
 	assert.deepEqual(notices, []);
+
 	// A failed removal of saved output is reported, and the console still closes.
 	KernelRuntime.prototype.execute = async () => ({
 		kernelReset: false,
@@ -365,16 +440,10 @@ try {
 	const long = await tool.execute("long", { code: "print('line\\n' * 3000, end='')" }, undefined, () => {}, ctx);
 	outputDirectory = dirname(long.details.fullOutputPath);
 	chmodSync(outputDirectory, 0o500);
-	assert.equal(panes.size, 1);
+	assert.ok(isAlive(shortcutPid));
 	await assert.rejects(events.get("session_shutdown")(), (error) => String(error.path).startsWith(outputDirectory));
-	assert.equal(panes.size, 0);
+	await waitFor(() => !isAlive(shortcutPid));
 	assert.equal(existsSync(file), false);
-
-	process.env.HERDR_ENV = "0";
-	const outside = new CellsView(pi);
-	const before = calls.length;
-	await assert.rejects(outside.toggle(cwd, firstConnection), /requires a Herdr pane/);
-	assert.equal(calls.length, before);
 } finally {
 	KernelRuntime.prototype.execute = execute;
 	KernelRuntime.prototype.getConnectionFile = getConnectionFile;
@@ -384,47 +453,44 @@ try {
 		chmodSync(outputDirectory, 0o700);
 		rmSync(outputDirectory, { recursive: true, force: true });
 	}
-
-	if (originalPersistence === undefined) delete process.env.PI_IPYTHON_PERSISTENCE;
-	else process.env.PI_IPYTHON_PERSISTENCE = originalPersistence;
-	rmSync(connectionDirectory, { recursive: true, force: true });
-
-	if (originalHerdr === undefined) delete process.env.HERDR_ENV;
-	else process.env.HERDR_ENV = originalHerdr;
 }
 
 if (process.argv.includes("--kernel")) {
-	process.env.HERDR_ENV = "1";
 	const kernel = new KernelRuntime({ events: { emit() {} } });
-	const view = new CellsView(pi);
-	const config = { cwd: process.cwd() };
+	const kernelView = new CellsView(pi);
 	let recoveredConnection;
 
 	try {
-		const first = await kernel.getConnectionFile(config.cwd, undefined, () => {});
+		const first = await kernel.getConnectionFile(cwd, undefined, () => {});
 		assert.equal(existsSync(first), true);
-		await view.toggle(config.cwd, first);
+		await kernelView.toggle(cwd, first);
+		const firstPidFile = join(dirname(lastScript().match(/cat '([^']+)';/)[1]), "console.pid");
+		const firstPid = Number(readFileSync(firstPidFile, "utf8").trim());
+		assert.ok(isAlive(firstPid));
+
 		await assert.rejects(
 			kernel.execute(
 				"crash",
 				"import os; os._exit(1)",
-				config.cwd,
+				cwd,
 				undefined,
 				() => {},
 				() => {},
 			),
 			/kernel state was lost/,
 		);
-		recoveredConnection = await kernel.getConnectionFile(config.cwd, undefined, () => {});
+		recoveredConnection = await kernel.getConnectionFile(cwd, undefined, () => {});
 		assert.notEqual(recoveredConnection, first);
 		assert.equal(existsSync(first), false);
-		await view.toggle(config.cwd, recoveredConnection);
-		assert.equal(panes.size, 1);
+		await kernelView.toggle(cwd, recoveredConnection);
+		await waitFor(() => !isAlive(firstPid));
+		const secondPid = Number(readFileSync(firstPidFile, "utf8").trim());
+		assert.ok(isAlive(secondPid));
 
 		const recovered = await kernel.execute(
 			"recovered",
 			"saved = 42\nprint(saved)",
-			config.cwd,
+			cwd,
 			undefined,
 			() => {},
 			() => {},
@@ -432,13 +498,15 @@ if (process.argv.includes("--kernel")) {
 
 		assert.equal(recovered.kernelReset, true);
 		assert.equal(recovered.result.output.trim(), "42");
-		await view.shutdown();
+
+		await kernelView.shutdown();
+		await waitFor(() => !isAlive(secondPid));
 		assert.equal(existsSync(recoveredConnection), true);
 
 		const next = await kernel.execute(
 			"after-close",
 			"print(saved + 1)",
-			config.cwd,
+			cwd,
 			undefined,
 			() => {},
 			() => {},
@@ -447,16 +515,23 @@ if (process.argv.includes("--kernel")) {
 		assert.equal(next.kernelReset, false);
 		assert.equal(next.result.output.trim(), "43");
 	} finally {
-		await view.shutdown();
+		await kernelView.shutdown();
 		await kernel.shutdown();
-
-		if (originalHerdr === undefined) delete process.env.HERDR_ENV;
-		else process.env.HERDR_ENV = originalHerdr;
 	}
 
 	assert.equal(existsSync(recoveredConnection), false);
 	await assert.rejects(
-		kernel.getConnectionFile(config.cwd, undefined, () => {}),
+		kernel.getConnectionFile(cwd, undefined, () => {}),
 		/shutting down/,
 	);
 }
+
+cleanupSpawned();
+
+rmSync(connectionDirectory, { recursive: true, force: true });
+
+restoreEnvironment();
+
+console.log(
+	"cells: MULTIPLEXER and harness place fallback, PID reaping and reuse protection, transcript recording, toggle and shutdown passed",
+);

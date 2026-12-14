@@ -1,5 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -403,6 +403,14 @@ export class KernelRuntime {
 		signal: AbortSignal | undefined,
 		onProgress: (message: string) => void,
 	): Promise<void> {
+		const [command, ...args] = this.bridgeCommand;
+
+		if (command === PYTHON_PATH && args[0] === "-I" && args[1] && !existsSync(args[1])) {
+			throw new Error(
+				`IPython bridge file is missing (${args[1]}). The package was updated on disk; run /reload in Pi or restart the host.`,
+			);
+		}
+
 		renewEnvironment();
 		await this.ensureRuntime(signal, onProgress);
 		const waits: Promise<unknown>[] = [];
@@ -429,8 +437,6 @@ export class KernelRuntime {
 		this.stderr = "";
 		this.stopping = false;
 		this.ready = false;
-
-		const [command, ...args] = this.bridgeCommand;
 
 		const child = spawn(command, args, {
 			cwd,

@@ -250,7 +250,7 @@ if (mode === 'restart') {
 }
 // The result of this cell waits for its blocked save, so the host does not await it.
 harness.cell(${JSON.stringify(delayedSerialization(ready, release))}).catch(() => {});
-await waitFor(() => existsSync(${JSON.stringify(ready)}));
+await waitFor(() => existsSync(${JSON.stringify(ready)}), 45_000);
 if (mode !== 'initiating') {
     shutdown();
     await new Promise((resolve) => setImmediate(resolve));
